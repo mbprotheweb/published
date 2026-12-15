@@ -9,11 +9,15 @@
  *     "Reporting available", it downloads that client's last HOW_MANY notes of
  *     VISIT_TYPE, taken from the session notes already loaded on the page.
  *
- *   Dragon (admindragon.com) - click the bookmark on any Dragon page. Exports
- *     all HCBS goals with their objectives as "<worker's name>.json", named as
- *     the Dragon top bar shows the signed-in worker (also copied to the
- *     clipboard). On Goals > HCBS Goals it uses the filters set there.
- *     (Formerly the separate "Export HCBS Goals" bookmarklet.)
+ *   Dragon (admindragon.com; United Courage, Rayim) - click the bookmark on any
+ *     Dragon page while signed in as the worker. Exports, as one JSON:
+ *       - all HCBS goals with their objectives (on Goals > HCBS Goals: with the
+ *         filters set there), and
+ *       - the last DRAGON_SESSIONS confirmed sessions of each client's each
+ *         service, with the note filed for each.
+ *     The JSON is copied to the clipboard (to paste into pss-crm) and, while
+ *     DRAGON_DOWNLOAD_FILE is on, also saved as "<worker's name>.json".
+ *     The format is described above runDragon() below.
  *
  * This file is loaded by a small bookmarklet, so any change committed here
  * is picked up the next time the bookmark is clicked (GitHub can take up to
@@ -58,6 +62,8 @@
   const VISIT_TYPE = 'Peer Support'; // visit types containing this text
   const HOW_MANY = 3;                // how many notes per patient / client
   const PORTAL_AT_ONCE = 6;          // portal: PDFs requested at the same time
+  const DRAGON_SESSIONS = 3;         // Dragon: how many last sessions per client and service
+  const DRAGON_DOWNLOAD_FILE = true; // Dragon: also save the JSON as a file (it is always copied to the clipboard)
 
   if (window.__psNotesBusy) { alert('Already downloading, please wait.'); return; }
 
@@ -132,6 +138,8 @@
       'padding:10px 14px;font-size:13px;color:#222;box-shadow:0 4px 14px rgba(0,0,0,.25);max-width:420px;max-height:90vh;overflow:auto;line-height:1.45}' +
       '.hd{font-weight:bold;margin-bottom:4px;display:flex;justify-content:space-between;gap:14px}.x{cursor:pointer;color:#666}' +
       '.ok{color:#1a7f37}.bad{color:#b00}.dim{color:#888}.warn{color:#a15c00}.hd2{font-weight:bold;margin-top:6px}' +
+      '.btns{display:flex;gap:8px;margin-top:8px}button{padding:6px 12px;border-radius:6px;border:1px solid #2a6ebb;font-size:13px;' +
+      'cursor:pointer;background:#fff;color:#2a6ebb}button.go{background:#2a6ebb;color:#fff}' +
       '</style>';
     let logEl = null;
     const panel = title => {
@@ -160,7 +168,22 @@
       line(g, title, 'hd2');
       return { log: (msg, cls) => line(g, msg, cls) };
     };
-    return { panel, log, set, group };
+    // A row of buttons: [{ label, primary, onClick(button) }].
+    const buttons = defs => {
+      const row = document.createElement('div');
+      row.className = 'btns';
+      defs.forEach(d => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = d.label;
+        if (d.primary) b.className = 'go';
+        b.onclick = () => d.onClick(b);
+        row.appendChild(b);
+      });
+      logEl.appendChild(row);
+      return row;
+    };
+    return { panel, log, set, group, buttons };
   })();
 
   try {
@@ -176,14 +199,40 @@
   }
 
   /* =====================================================================
-   * Dragon (admindragon.com): export all HCBS goals with their objectives
-   * Same as the "Export HCBS Goals" bookmarklet: from any Dragon page it
-   * exports every goal; on Goals > HCBS Goals it uses the filters set there.
-   * Downloads "<worker's name>.json" (hcbs-goals-<date>.json if the name isn't
-   * on the page) and copies the same JSON to the clipboard.
+   * Dragon (admindragon.com): HCBS goals + each client's last sessions
+   *
+   * From any Dragon page it exports every goal; on Goals > HCBS Goals it uses
+   * the filters set there. The sessions are the signed-in worker's own, read
+   * the way the Provider Session List does (/teachersession/sessionlist) and
+   * each note the way its View button does (/teachersession/viewsession).
+   *
+   * The JSON (format 2; what was there before is unchanged):
+   *   {
+   *     "format": 2, "exported_at": "<ISO time>", "worker": "LAST FIRST", "agency": "UNITED COURAGE",
+   *     "count": <number of goals>,
+   *     "goals": [ { client, service, goal, objectives: [..], goal_id, start_date, end_date, adl_goal,
+   *                  during_school_hours, modality, provider_assigned_goal, valued_outcomes, agency, record_id } ],
+   *     "sessions_per_service": 3,
+   *     "sessions": [ {
+   *         client: "LAST FIRST", client_dob: "YYYY-MM-DD" | null, service: "PREVOC", agency: "UNITED COURAGE",
+   *         session_date: "YYYY-MM-DD", start_time: "HH:mm", end_time: "HH:mm", duration_minutes: 90,
+   *         approved: true,                        // the note is approved in Dragon (false: confirmed, not approved yet)
+   *         goals: [ { goal, objectives: [..], goal_id } ],   // the goal(s) ticked on the note, with the objectives ticked
+   *         location: "Home" | "Community", community_location: "Library" | null,
+   *         address: "<street address>" | null,    // only for a session away from home
+   *         interventions: ["Encouragement"], intervention_other: "" ,
+   *         progress: "MILD IMPROVEMENT",
+   *         staff_action: "...", response: "...",  // the note's two texts, as Dragon saved them
+   *         type_of_contact: "In Person", worked_with: "Individual", plan_of_action: ["Continue with current plan"],
+   *         session_id: "<Dragon's id of the session>"
+   *     } ],                                       // newest first within each client and service
+   *     "sessions_problems": [ "<what could not be read, in a sentence>" ]
+   *   }
    * ===================================================================== */
   async function runDragon() {
     const BASE = location.origin;
+    ui.panel('Dragon export');
+    const goalsLine = ui.log('Goals: reading…');
 
     // On the HCBS Goals page, use its agency and current filters.
     // Anywhere else (e.g. the dashboard), load that page in the background to get the agency.
@@ -196,13 +245,13 @@
         const r = await fetch(`${BASE}/goal/hcbs-goals`, { credentials: 'same-origin' });
         if (!r.ok || /\/login/i.test(r.url)) throw new Error();
         doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-      } catch (e) { alert('Could not open HCBS Goals in the background. Are you logged in to Dragon?'); return; }
+      } catch (e) { ui.set(goalsLine, 'Could not open HCBS Goals in the background. Are you logged in to Dragon?', 'bad'); return; }
     }
     // Filters only apply when run from the goals page itself; elsewhere export everything.
     const val = sel => { if (!onGoalsPage && sel !== 'input#agency_id') return ''; const el = doc.querySelector(sel); return el ? (el.value || '') : ''; };
     const csrf = (document.querySelector('meta[name="csrf-token"]') || doc.querySelector('meta[name="csrf-token"]') || {}).content || '';
     const agencyId = val('input#agency_id');
-    if (!agencyId) { alert('Could not find your agency. Are you logged in to Dragon?'); return; }
+    if (!agencyId) { ui.set(goalsLine, 'Could not find your agency. Are you logged in to Dragon?', 'bad'); return; }
 
     const strip = s => {
       if (s == null) return '';
@@ -294,27 +343,273 @@
         };
       }));
 
-      const out = { exported_at: new Date().toISOString(), count: goals.length, goals };
-      const json = JSON.stringify(out, null, 2);
+      const nObj = goals.reduce((n, g) => n + g.objectives.length, 0);
+      ui.set(goalsLine, `Goals: ${goals.length} goals, ${nObj} objectives ✔` +
+        (fallbacks ? ` (${fallbacks} needed a separate objectives lookup)` : ''), 'ok');
 
-      let copied = false;
-      try { await navigator.clipboard.writeText(json); copied = true; } catch (e) { /* needs focus */ }
+      // ---- the last sessions of each client's each service, with their notes
+      const sessLine = ui.log('Sessions: reading the list…');
+      const agencyName = (goals.find(g => g.agency) || {}).agency || '';
+      let sessions = [], sessionProblems = [];
+      try {
+        const got = await lastSessions(sessLine, agencyName);
+        sessions = got.sessions;
+        sessionProblems = got.problems;
+        const groups = new Set(sessions.map(x => x.client + '|' + x.service)).size;
+        ui.set(sessLine, `Sessions: ${sessions.length} notes (the last ${DRAGON_SESSIONS} or fewer of ${groups} client-service` +
+          `${groups === 1 ? '' : 's'}) ✔`, sessions.length ? 'ok' : 'warn');
+      } catch (e) {
+        console.error(e);
+        sessionProblems = ['The sessions could not be read: ' + e.message + '.'];
+        ui.set(sessLine, 'Sessions: not read (' + e.message + '). The goals are still exported.', 'bad');
+      }
+      sessionProblems.forEach(m => ui.log(m, 'warn'));
 
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
-      // Named after the worker signed in to Dragon, as the top bar shows it (e.g. "SUSSMAN SHLOIMY.json").
       const who = document.querySelector('.dragon-topbar-username') || doc.querySelector('.dragon-topbar-username');
       const worker = who ? clean(who.getAttribute('title') || who.textContent) : '';
-      a.download = worker ? `${worker}.json` : `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      const out = {
+        format: 2, exported_at: new Date().toISOString(), worker: worker, agency: agencyName,
+        count: goals.length, goals,
+        sessions_per_service: DRAGON_SESSIONS, sessions, sessions_problems: sessionProblems
+      };
+      const json = JSON.stringify(out, null, 2);
 
-      const nObj = goals.reduce((n, g) => n + g.objectives.length, 0);
-      alert(`Exported ${goals.length} goals, ${nObj} objectives.` +
-        (copied ? '\nCopied to clipboard and downloaded.' : '\nDownloaded (clipboard copy was blocked).') +
-        (fallbacks ? `\n(${fallbacks} goal(s) needed a separate objectives lookup.)` : ''));
+      // Copy to the clipboard (to paste into pss-crm). A click on "Copy" always works;
+      // the automatic copy can be refused when the page doesn't have the focus.
+      const copy = async () => {
+        try { await navigator.clipboard.writeText(json); return true; } catch (e) { /* try the older way */ }
+        try {
+          const t = document.createElement('textarea');
+          t.value = json;
+          t.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+          document.body.appendChild(t);
+          t.select();
+          const ok = document.execCommand('copy');
+          t.remove();
+          return ok;
+        } catch (e) { return false; }
+      };
+      // Named after the worker signed in to Dragon, as the top bar shows it (e.g. "SUSSMAN SHLOIMY.json").
+      const fileName = worker ? `${worker}.json` : `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
+      const download = () => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+        a.download = fileName;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      };
+
+      const copied = await copy();
+      const copyLine = ui.log(copied ? 'Copied to the clipboard ✔' : 'Not copied yet: click Copy.', copied ? 'ok' : 'warn');
+      if (DRAGON_DOWNLOAD_FILE) { download(); ui.log('Saved as "' + fileName + '"', 'ok'); }
+      ui.buttons([
+        { label: copied ? 'Copy again' : 'Copy', primary: !copied, onClick: async () => {
+          const ok = await copy();
+          ui.set(copyLine, ok ? 'Copied to the clipboard ✔' : 'The copy was refused. Use Download file.', ok ? 'ok' : 'bad');
+        } },
+        { label: 'Download file', onClick: download }
+      ]);
     } catch (err) {
-      alert('HCBS goals export failed: ' + err.message);
+      ui.log('The export failed: ' + err.message, 'bad');
+    }
+
+    // The signed-in worker's last DRAGON_SESSIONS confirmed sessions for each client and service.
+    async function lastSessions(line, agencyName) {
+      const problems = [];
+      const postForm = async (path, data) => {
+        const r = await fetch(BASE + path, {
+          method: 'POST', credentials: 'same-origin',
+          headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+          body: new URLSearchParams(data)
+        });
+        if (!r.ok) throw new Error(`${path} failed (HTTP ${r.status})`);
+        return r.json();
+      };
+
+      // The worker and the agency, as the Provider Session List page has them.
+      let sdoc = document;
+      const onListPage = /^\/teachersession\/listteachersession\/?$/.test(location.pathname) &&
+        !!(document.querySelector('input#select_teacher') || {}).value;
+      if (!onListPage) {
+        const r = await fetch(`${BASE}/teachersession/listteachersession`, { credentials: 'same-origin' });
+        if (!r.ok || /\/login/i.test(r.url)) throw new Error('the session list did not open');
+        sdoc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      }
+      const hidden = sel => ((sdoc.querySelector(sel) || {}).value || '');
+      const teacherId = hidden('input#select_teacher');
+      const listAgencyId = hidden('input#select_agency') || agencyId;
+      if (!teacherId) throw new Error('this sign-in is not a worker\'s own, so it has no session list of its own');
+
+      // The worker's clients (for a date of birth to check the name by, and to know when to look a year back).
+      const dob = {}, clientIds = [];
+      try {
+        const j = await postForm('/teachersession/getstudentbyteacher', { teacher_id: teacherId, agency_id: listAgencyId, show_all_student: 0 });
+        (j.student || []).forEach(st => {
+          clientIds.push(st.student_id);
+          dob[st.student_id] = /^\d{4}-\d{2}-\d{2}$/.test(st.student_dob || '') ? st.student_dob : null;
+        });
+      } catch (e) { /* the sessions still export, without dates of birth */ }
+
+      // A year of the session list, as its table asks for it.
+      const scols = ['teacher_name|td.teacher_name|true|true', 'student_name|sd.student_name|true|true',
+        'session_timein|session_timein|true|true', 'session_timeout||true|true',
+        'evv_clockout_time|evv_clockout_time|true|false', 'mandate|mandate|false|false',
+        'session_groupsize|session_groupsize|true|true', 'session_duration|session_duration|true|true',
+        'session_date|session_date|true|true', 'location|location|false|true', 'session_type|session_type|true|true',
+        'visit_code|visit_code|false|false', 'session_notes|session_notes|true|false',
+        'date_submitted|sts.date_submitted|false|true', 'session_index|sts.id|true|false',
+        'send_to_payroll|sts.send_to_payroll|false|false', 'is_approve|sts.is_approve|false|false',
+        'emedny_sent|es.id|false|false', 'action|action|true|false'];
+      const listYear = async year => {
+        let all = [], from = 0, total = Infinity, n = 1;
+        while (from < total) {
+          const p = new URLSearchParams();
+          p.set('draw', n++);
+          scols.forEach((c, i) => {
+            const [data, name, searchable, orderable] = c.split('|');
+            p.set(`columns[${i}][data]`, data); p.set(`columns[${i}][name]`, name);
+            p.set(`columns[${i}][searchable]`, searchable); p.set(`columns[${i}][orderable]`, orderable);
+            p.set(`columns[${i}][search][value]`, ''); p.set(`columns[${i}][search][regex]`, 'false');
+          });
+          p.set('order[0][column]', '8'); p.set('order[0][dir]', 'desc');
+          p.set('start', from); p.set('length', 500);
+          p.set('search[value]', ''); p.set('search[regex]', 'false');
+          p.set('agency_id', listAgencyId); p.set('teacher_id', teacherId);
+          ['assignment_supervisor', 'student_id'].forEach(k => p.set(k, ''));
+          p.set('year', year);
+          ['month', 'session_date', 'session_group_size', 'from_approval_date', 'to_approval_date', 'from_session_date',
+            'to_session_date', 'program_type', 'billable_days', 'filter_is_approve', 'sent_to_sesis_filter',
+            'overage_filter', 'index_search'].forEach(k => p.set(k, ''));
+          const r = await fetch(`${BASE}/teachersession/sessionlist?${p}`, { headers, credentials: 'same-origin' });
+          if (!r.ok) throw new Error(`the session list failed (HTTP ${r.status})`);
+          const j = await r.json();
+          const batch = j.data || [];
+          all = all.concat(batch);
+          total = Number(j.recordsFiltered ?? j.recordsTotal ?? all.length);
+          if (!batch.length) break;
+          from += batch.length;
+        }
+        return all;
+      };
+
+      const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+      const pad = x => String(x).padStart(2, '0');
+      const isoDay = v => {                      // "01-Jan-2026" or "2026-01-01" -> "2026-01-01"
+        const t = String(v || '').trim();
+        let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(t);
+        if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+        m = /^(\d{1,2})-([A-Za-z]{3})[A-Za-z]*-(\d{4})$/.exec(t);
+        return m && MONTHS[m[2].toLowerCase()] ? `${m[3]}-${pad(MONTHS[m[2].toLowerCase()])}-${pad(m[1])}` : '';
+      };
+      const hhmm = v => {                        // "03:45 PM" -> "15:45"
+        const m = /^(\d{1,2}):(\d{2})\s*([AP]M)?$/i.exec(String(v || '').trim());
+        if (!m) return '';
+        let h = +m[1] % 12;
+        if (!m[3]) h = +m[1]; else if (/pm/i.test(m[3])) h += 12;
+        return h < 24 && +m[2] < 60 ? `${pad(h)}:${m[2]}` : '';
+      };
+      const now = new Date();
+      const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+      // Confirmed sessions (a note was filed), up to today, newest first, by client and service.
+      const groups = new Map(), seenRows = new Set();
+      const take = rows => rows.forEach(row => {
+        const day = isoDay(row.session_date);
+        const key = `${row.session}|${row.session_student_id}`;
+        if (+row.is_confirmed !== 1 || !day || day > today || !row.session || !row.session_student_id || seenRows.has(key)) return;
+        seenRows.add(key);
+        const g = `${row.session_student_id}|${row.hcbs_hcode_id}`;
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push({ row, day, start: hhmm(row.session_timein) });
+      });
+      const year = now.getFullYear();
+      take(await listYear(year));
+      const short = () => [...groups.values()].some(l => l.length < DRAGON_SESSIONS) || !groups.size ||
+        clientIds.some(id => ![...groups.keys()].some(k => k.startsWith(id + '|')));
+      if (short()) {
+        ui.set(line, 'Sessions: reading last year’s list too…');
+        try { take(await listYear(year - 1)); } catch (e) { problems.push('Last year’s sessions could not be read, so a service may have fewer than ' + DRAGON_SESSIONS + '.'); }
+      }
+      groups.forEach(l => l.sort((a, b) => b.day.localeCompare(a.day) || b.start.localeCompare(a.start)));
+
+      const plain = v => {                       // a note's text: plain, its paragraphs kept
+        let t = v == null ? '' : String(v);
+        if (/<[a-z!\/]|&[a-z#0-9]+;/i.test(t)) {
+          const d = document.createElement('div');
+          d.innerHTML = t.replace(/<br\s*\/?>/gi, '\n');
+          t = d.textContent || '';
+        }
+        return t.replace(/\r\n?/g, '\n').split('\n').map(x => x.replace(/[ \t ]+/g, ' ').trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+      };
+      const parsed = v => { if (typeof v !== 'string') return v || null; try { return JSON.parse(v); } catch (e) { return null; } };
+
+      // One session's note, as its View button loads it.
+      const noteOf = async item => {
+        const row = item.row, sid = row.session_student_id;
+        const j = await postForm('/teachersession/viewsession', { session: row.session, student_id: sid });
+        const sd = j.session_details || {}, S = j.sessionsData || {}, conf = S.session_confirmed || {};
+        const sn = (S.session_notes || {})[sid];
+        if (!sn) return null;
+        const ticked = parsed(conf.goals_objectives) || {};
+        const noteGoals = (sd.goals_selected || [])
+          .filter(g => !g.student_id || g.student_id === sid)
+          .map(g => ({
+            goal: strip(g.description),
+            objectives: (Array.isArray(ticked[g.id]) ? ticked[g.id] : []).map(strip).filter(Boolean),
+            goal_id: g.id ?? null
+          }));
+        const place = strip(sn.service_location);
+        const away = !!place && !/^home$/i.test(place);
+        const community = typeof sn.community_location === 'string' ? strip(sn.community_location) : '';
+        const minutes = Number((S.session_data || {}).session_duration);
+        return {
+          client: strip(row.student_name || sd.student_name),
+          client_dob: dob[sid] || null,
+          service: strip(sd.hcode_name || ((S.session_data || {}).hcbs_hcodes || {}).description || String(row.session_type || '').split('/').pop()),
+          agency: agencyName,
+          session_date: isoDay(sd.session_date) || item.day,
+          start_time: hhmm(sd.session_timein) || item.start,
+          end_time: hhmm(sd.session_timeout) || hhmm(row.session_timeout),
+          duration_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : null,
+          approved: +(sd.notes_approved ?? row.notes_approved) === 1,
+          goals: noteGoals,
+          location: place,
+          community_location: away && community ? community : null,
+          address: away ? (strip(conf.session_address_other || sd.session_address_other) || null) : null,
+          interventions: strip(sn.intervention_method).split(/\s*,\s*/).filter(Boolean),
+          intervention_other: strip(sn.intervention_other),
+          progress: strip(sn.moderator_name),
+          staff_action: plain(sn.staff_action || sn.activity),
+          response: plain(sn.client_response),
+          type_of_contact: strip(sn.type_of_contact),
+          worked_with: strip(sn.worked_with),
+          plan_of_action: (Array.isArray(sn.plan_of_action) ? sn.plan_of_action : []).map(strip).filter(Boolean),
+          session_id: row.session
+        };
+      };
+
+      // For each client and service: its newest sessions, until DRAGON_SESSIONS notes are read.
+      const lists = [...groups.values()];
+      let done = 0;
+      const out = new Map();
+      await pool(lists, 4, async list => {
+        const got = [];
+        let failed = 0, tried = 0;
+        for (const item of list) {
+          if (got.length >= DRAGON_SESSIONS || failed >= 3 || tried >= DRAGON_SESSIONS + 5) break;
+          tried++;
+          try {
+            const note = await noteOf(item);
+            if (note && (note.staff_action || note.response)) { got.push(note); done++; ui.set(line, `Sessions: ${done} notes read…`); }
+          } catch (e) { failed++; }
+        }
+        if (failed) problems.push(`${strip(list[0].row.student_name)}, ${String(list[0].row.session_type || '').split('/').pop()}: ${failed} session note${failed === 1 ? '' : 's'} could not be opened.`);
+        out.set(list, got);
+      });
+      const sessions = [].concat(...lists.map(l => out.get(l) || []));
+      sessions.sort((a, b) => a.client.localeCompare(b.client) || a.service.localeCompare(b.service) ||
+        b.session_date.localeCompare(a.session_date) || b.start_time.localeCompare(a.start_time));
+      return { sessions, problems };
     }
   }
 
