@@ -32,11 +32,16 @@
  *   1. client cards marked "Reporting available" -> client IDs (from the page)
  *   2. session notes already shown on the page    -> note IDs (from the page; to
  *      reach older notes, pick a bigger "Per page" on the portal first)
- *   3. POST /api/peer-services/insync-note-pdf {sessionNoteId} for each note
- *      (the same call the "View InSync note" button makes). Each takes ~20 s
- *      because the portal fetches it from InSync, so up to PORTAL_AT_ONCE run
- *      at the same time. Failures that might be temporary are retried one at a
- *      time; notes with no signed InSync PDF are replaced by the next older one.
+ *   3. Notes signed in InSync: POST /api/peer-services/insync-note-pdf
+ *      {sessionNoteId} (the same call the "View InSync note" button makes).
+ *      Each takes ~20 s because the portal fetches it from InSync, so up to
+ *      PORTAL_AT_ONCE run at the same time. Failures that might be temporary
+ *      are retried once, one at a time.
+ *   4. Notes not in InSync yet (e.g. "Not Started", "Correction awaiting
+ *      delivery"), or whose InSync PDF can't be loaded: a PDF is built in the
+ *      browser from the note on the page, with the same sections as the InSync
+ *      note. It says at the top, and in the file name, that it is not the
+ *      signed InSync note.
  */
 (async () => {
   /* ===== Settings ===== */
@@ -211,7 +216,7 @@
     notes.sort((a, b) =>
       (b.sessionDate || '').localeCompare(a.sessionDate || '') || (b.sessionStartMinutes || 0) - (a.sessionStartMinutes || 0));
     ui.log(clients.length + ' client' + (clients.length === 1 ? '' : 's') + ' with reporting available, ' +
-      notes.length + ' notes loaded on the page. Getting the PDFs from InSync (about 20 seconds)…', 'dim');
+      notes.length + ' notes loaded on the page. Getting the PDFs (the ones from InSync take about 20 seconds)…', 'dim');
 
     const cur = new URLSearchParams(location.search);
     const pdfParams = new URLSearchParams();
@@ -222,19 +227,14 @@
       c: c,
       g: ui.group(c.name),
       got: 0,
+      fromInSync: 0,
+      built: 0,
       retry: [],
       queue: notes.filter(n =>
         (c.id ? n.peerServiceClientId === c.id : clean(n.clientName).toLowerCase() === c.name.toLowerCase()) &&
         (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted))
     }));
-    const nextNote = p => {
-      while (p.queue.length) {
-        const n = p.queue.shift();
-        if (n.canViewInSyncPdf === false) { p.g.log(usDate(n.sessionDate) + ' – skipped (no signed InSync PDF yet)', 'dim'); continue; }
-        return n;
-      }
-      return null;
-    };
+    const nextNote = p => p.queue.shift() || null;
 
     // Progress per note, kept apart from the page's own note objects.
     const st = new Map();
@@ -266,6 +266,7 @@
       const buf = await r.arrayBuffer();
       if (!isPdf(buf)) return fail(p, n, 'InSync did not return a readable PDF', true);
       p.got++;
+      p.fromInSync++;
       const dup = await sameAs(buf, p.c.name + ' ' + when);
       saveBlob(new Blob([buf], { type: 'application/pdf' }), p.c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id));
       ui.set(s.line, when + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
@@ -278,8 +279,29 @@
         ui.set(s.line, usDate(n.sessionDate) + ' – will try again (' + msg + ')', 'dim');
         return 'retry';
       }
-      ui.set(s.line, usDate(n.sessionDate) + ' – skipped (' + msg + ')', 'dim');
-      return 'skip';
+      return buildLocal(p, n, false, 'InSync PDF unavailable: ' + msg);
+    }
+
+    // A PDF of the note as it stands in the portal, for notes InSync has no PDF of.
+    function buildLocal(p, n, notInSync, why) {
+      const s = stOf(n), when = usDate(n.sessionDate);
+      if (!s.line) s.line = p.g.log(when + ' – building PDF from the portal…');
+      try {
+        const status = prettyStatus(n);
+        const banner = notInSync
+          ? 'NOT YET IN INSYNC (InSync status: ' + status + '). Built from the note as submitted in the Serenity Ops Portal; this is not the signed InSync note.'
+          : 'PORTAL COPY (' + why + '). Built from the note as submitted in the Serenity Ops Portal; this is not the signed InSync note.';
+        const bytes = notePdf(n, p.c.name, banner);
+        p.got++;
+        p.built++;
+        saveBlob(new Blob([bytes], { type: 'application/pdf' }),
+          p.c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id) + (notInSync ? ' (not in InSync yet)' : ' (portal copy)'));
+        ui.set(s.line, when + ' – built from the portal ✔ (' + (notInSync ? 'not in InSync yet: ' + status : why) + ')', 'ok');
+      } catch (e) {
+        console.error(e);
+        ui.set(s.line, when + ' – could not build the PDF (' + e.message + ')', 'bad');
+      }
+      return 'built';
     }
 
     // Rounds: everything that's needed goes out at once; after a temporary
@@ -299,27 +321,219 @@
       if (!jobs.length) break;
       let retries = 0;
       await pool(jobs, oneAtATime ? 1 : PORTAL_AT_ONCE, async j => {
+        if (j.n.canViewInSyncPdf === false) return buildLocal(j.p, j.n, true);
         if (await getPdf(j.p, j.n) === 'retry') retries++;
       });
       oneAtATime = retries > 0;
     }
     await saveChain;
 
-    let total = 0, short = 0;
+    let total = 0, short = 0, built = 0;
     plans.forEach(p => {
       total += p.got;
+      built += p.built;
       if (p.got < HOW_MANY) { short++; p.g.log('Only ' + p.got + ' of ' + HOW_MANY + ' in the notes loaded on the page.', 'bad'); }
     });
     const secs = Math.round((Date.now() - t0) / 1000);
     ui.log(short
       ? 'Finished in ' + secs + ' s – ' + total + ' PDFs. To reach older notes, choose a bigger "Per page" under Session Notes and run it again.'
-      : 'Done in ' + secs + ' s – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client).',
+      : 'Done in ' + secs + ' s – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client' +
+        (built ? '; ' + built + ' built from the portal because InSync has no PDF of them yet' : '') + ').',
       short ? 'bad' : 'ok');
   }
 
   function usDate(iso) {
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || '');
     return m ? +m[2] + '/' + +m[3] + '/' + m[1] : (iso || '');
+  }
+
+  function prettyStatus(n) {
+    const raw = n.insyncDeliveryState || n.insyncRemoteStatus || n.status || '';
+    const t = String(raw).replace(/^IN_SYNC_/, '').replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+    return t || 'Not in InSync';
+  }
+
+  /* ===== Note -> PDF (same sections as the InSync note) ===== */
+  function notePdf(n, clientName, banner) {
+    const pad = x => String(x).padStart(2, '0');
+    const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(n.sessionDate || '');
+    const at = mins => {
+      if (!d || mins == null) return '';
+      const t = new Date(+d[1], +d[2] - 1, +d[3], 0, mins);
+      const h = t.getHours();
+      return pad(t.getMonth() + 1) + '/' + pad(t.getDate()) + '/' + t.getFullYear() + ' ' + pad(h % 12 || 12) + ':' + pad(t.getMinutes()) + ' ' + (h < 12 ? 'AM' : 'PM');
+    };
+    const visit = d ? d[2] + '/' + d[3] + '/' + d[1] : (n.sessionDate || '');
+    const dob = /^(\d{4})-(\d{2})-(\d{2})/.exec(n.clientDateOfBirth || '');
+    const dur = n.durationMinutes;
+    const NAMES = { NON_ENGLISH: 'Other than English', IN_PERSON: 'In Person', CLIENT_HOME: 'Client Home' };
+    const words = v => NAMES[v] || String(v || '').replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+    const place = [n.locationStreetAddress, n.locationCity, [n.locationState, n.locationPostalCode].filter(Boolean).join(' ')]
+      .filter(Boolean).join(', ') || n.locationText || words(n.locationCategory);
+
+    const B = [];   // blocks: { runs: [[text, bold]], size, gap, color, indent }
+    const add = (runs, size, gap, color, indent) => B.push({ runs: runs, size: size || 10, gap: gap || 0, color: color, indent: indent || 0 });
+    const kv = (label, value) => { if (value) add([[label + ': ', 1], [String(value), 0]], 10, 1); };
+    const section = (label, text) => {
+      if (!text) return;
+      add([[label, 1]], 10.5, 9);
+      String(text).split(/\n+/).forEach((para, i) => { if (para.trim()) add([[para.trim(), 0]], 10, i ? 4 : 3); });
+    };
+
+    add([[banner, 1]], 9.5, 0, '0.62 0.1 0.1');
+    add([['Note of Session', 1]], 15, 12);
+    add([[n.derivedEncounterTypeLabel || VISIT_TYPE, 0]], 10, 2, '0.35 0.35 0.35');
+    add([['', 0]], 6, 4);
+    kv('Client', clientName);
+    kv('DOB', dob ? dob[2] + '/' + dob[3] + '/' + dob[1] : '');
+    kv('Visit Date', visit);
+    kv('Start Time', at(n.sessionStartMinutes));
+    kv('End Time', dur != null ? at((n.sessionStartMinutes || 0) + dur) : '');
+    kv('Total Time', dur != null ? Math.floor(dur / 60) + ' hr ' + (dur % 60) + ' min' : '');
+    kv('Peer', n.peerName);
+    kv('Session', [words(n.sessionLanguageCategory), words(n.sessionMode), words(n.locationCategory)].filter(Boolean).join(' / ') + (n.isOffsite ? ' / Off-site' : ''));
+    section('Persons Present:', n.personsPresent);
+    section('Location of Meeting:', place);
+    section('Justification for Offsite Delivery:', n.offsiteJustification);
+    section('Focus of the meeting:', n.focusOfMeeting);
+    section('What activities took place, and for how long?', n.activitiesSummary);
+    const iv = Array.isArray(n.interventions) ? n.interventions.filter(x => x && (x.label || x.details)) : [];
+    if (iv.length || n.interventionDetails) {
+      add([['Peer Support Interventions:', 1]], 10.5, 9);
+      if (iv.length) {
+        add([[iv.map(x => x.label).filter(Boolean).join(', '), 0]], 10, 3);
+        iv.forEach(x => { if (x.details) add([[(x.label || 'Intervention') + ': ', 1], [x.details, 0]], 10, 5); });
+      } else {
+        String(n.interventionDetails).split(/\n+/).forEach((para, i) => { if (para.trim()) add([[para.trim(), 0]], 10, i ? 4 : 3); });
+      }
+    }
+    section("Patient's Response/Content:", n.patientResponse);
+    section('Plan:', n.nextPlan);
+    if (n.submittedAt) {
+      const t = new Date(n.submittedAt);
+      add([['Submitted in the Serenity Ops Portal' + (n.peerName ? ' by ' + n.peerName : '') + ' on ' +
+        (isNaN(t) ? n.submittedAt : t.toLocaleString('en-US')), 0]], 8.5, 16, '0.35 0.35 0.35');
+    }
+
+    const header = clientName + ' ' + '–' + ' Visit ' + visit + ' (' + (n.derivedEncounterTypeLabel || VISIT_TYPE) + ')';
+    return makePdf(clientName + ' ' + visit, B, header, 'Serenity Ops Portal copy ' + '–' + ' not the signed InSync note');
+  }
+
+  /* ===== Minimal PDF writer: A4, Helvetica, wrapped text, page numbers ===== */
+  function makePdf(title, blocks, header, footer) {
+    const HELV = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+    const HELV_B = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
+    const EXTRA = { '‘': [0x91, 222, 278], '’': [0x92, 222, 278], '“': [0x93, 333, 500], '”': [0x94, 333, 500],
+      '•': [0x95, 350, 350], '–': [0x96, 556, 556], '—': [0x97, 1000, 1000], '…': [0x85, 1000, 1000] };
+    const width = [new Array(256).fill(556), new Array(256).fill(556)];
+    for (let c = 32; c < 127; c++) { width[0][c] = HELV[c - 32]; width[1][c] = HELV_B[c - 32]; }
+    Object.keys(EXTRA).forEach(k => { const e = EXTRA[k]; width[0][e[0]] = e[1]; width[1][e[0]] = e[2]; });
+    const enc = str => {   // text -> WinAnsi byte codes
+      const out = [];
+      for (const ch of String(str).normalize('NFC')) {
+        const c = ch.codePointAt(0);
+        if (c >= 32 && c < 127) out.push(c);
+        else if (EXTRA[ch]) out.push(EXTRA[ch][0]);
+        else if (c === 9 || c === 0xA0) out.push(32);
+        else if (c === 0xAD) out.push(45);
+        else if (c > 0xA0 && c < 0x100) out.push(c);
+        else if (c >= 32) out.push(63);
+      }
+      return out;
+    };
+    const hex = bytes => '<' + bytes.map(b => (b < 16 ? '0' : '') + b.toString(16)).join('') + '>';
+    const measure = (bytes, bold, size) => bytes.reduce((w, b) => w + width[bold ? 1 : 0][b], 0) * size / 1000;
+
+    const PW = 595, PH = 842, L = 50, R = 545, TOP = 792, BOTTOM = 64;
+    const pages = [];
+    let ops, y;
+    const newPage = () => { ops = []; pages.push(ops); y = TOP; };
+    newPage();
+    const text = (x, yy, size, bold, bytes, color) => {
+      ops.push((color || '0 0 0') + ' rg BT /' + (bold ? 'F2' : 'F1') + ' ' + size + ' Tf 1 0 0 1 ' +
+        x.toFixed(2) + ' ' + yy.toFixed(2) + ' Tm ' + hex(bytes) + ' Tj ET');
+    };
+
+    blocks.forEach(blk => {
+      const size = blk.size, lh = size * 1.32, maxW = R - L - blk.indent;
+      // words with their font; a word too long for a line is cut into pieces
+      const toks = [];
+      blk.runs.forEach(([t, bold]) => {
+        const all = String(t).split(/ +/).filter(Boolean), trailing = / $/.test(t);
+        all.forEach((w, i) => {
+          let bytes = enc(w);
+          while (measure(bytes, bold, size) > maxW && bytes.length > 1) {
+            let k = bytes.length - 1;
+            while (k > 1 && measure(bytes.slice(0, k), bold, size) > maxW) k--;
+            toks.push({ b: bytes.slice(0, k), bold: bold, sp: false });
+            bytes = bytes.slice(k);
+          }
+          toks.push({ b: bytes, bold: bold, sp: i < all.length - 1 || trailing });
+        });
+      });
+      const lines = [];
+      let line = [], lw = 0;
+      toks.forEach(tk => {
+        const w = measure(tk.b, tk.bold, size);
+        const spW = line.length && line[line.length - 1].sp ? measure([32], line[line.length - 1].bold, size) : 0;
+        if (line.length && lw + spW + w > maxW) { lines.push(line); line = []; lw = 0; }
+        lw += (line.length ? (line[line.length - 1].sp ? measure([32], line[line.length - 1].bold, size) : 0) : 0) + w;
+        line.push(tk);
+      });
+      if (line.length) lines.push(line);
+      if (!lines.length) lines.push([]);
+      y -= blk.gap;
+      lines.forEach(ln => {
+        if (y - lh < BOTTOM) newPage();
+        y -= lh;
+        let x = L + blk.indent, run = [], runBold = null;
+        const flush = () => { if (run.length) { text(x, y, size, runBold, run, blk.color); x += measure(run, runBold, size); } run = []; };
+        ln.forEach((tk, i) => {
+          if (runBold !== null && tk.bold !== runBold) flush();
+          runBold = tk.bold;
+          run = run.concat(tk.b);
+          if (tk.sp && i < ln.length - 1) run.push(32);
+        });
+        flush();
+      });
+    });
+
+    // header (from page 2) and footer on every page
+    const N = pages.length;
+    pages.forEach((pg, i) => {
+      ops = pg;
+      if (i > 0) {
+        let hb = enc(header);
+        while (hb.length > 3 && measure(hb, false, 8) > R - L) hb = hb.slice(0, -4).concat(enc('...'));
+        text(L, 815, 8, false, hb, '0.4 0.4 0.4');
+      }
+      text(L, 34, 8, false, enc(footer), '0.4 0.4 0.4');
+      const pn = enc('Page ' + (i + 1) + ' / ' + N);
+      text(R - measure(pn, false, 8), 34, 8, false, pn, '0.4 0.4 0.4');
+    });
+
+    // assemble the file
+    const objs = [];
+    const add = body => { objs.push(body); return objs.length; };
+    const catalog = add(null), pagesObj = add(null);
+    const f1 = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+    const f2 = add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+    const info = add('<< /Title ' + hex(enc(title)) + ' /Producer (InSync Peer Support PDFs bookmarklet) >>');
+    const kids = pages.map(pg => {
+      const content = pg.join('\n');
+      const c = add('<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream');
+      return add('<< /Type /Page /Parent ' + pagesObj + ' 0 R /MediaBox [0 0 ' + PW + ' ' + PH + '] /Contents ' + c +
+        ' 0 R /Resources << /Font << /F1 ' + f1 + ' 0 R /F2 ' + f2 + ' 0 R >> >> >>');
+    });
+    objs[catalog - 1] = '<< /Type /Catalog /Pages ' + pagesObj + ' 0 R >>';
+    objs[pagesObj - 1] = '<< /Type /Pages /Kids [' + kids.map(k => k + ' 0 R').join(' ') + '] /Count ' + kids.length + ' >>';
+    let out = '%PDF-1.4\n';
+    const offsets = objs.map((body, i) => { const o = out.length; out += (i + 1) + ' 0 obj\n' + body + '\nendobj\n'; return o; });
+    const xref = out.length;
+    out += 'xref\n0 ' + (objs.length + 1) + '\n0000000000 65535 f \n' +
+      offsets.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('') +
+      'trailer\n<< /Size ' + (objs.length + 1) + ' /Root ' + catalog + ' 0 R /Info ' + info + ' 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+    return new TextEncoder().encode(out);
   }
 
   function portalPdfError(status, code) {
