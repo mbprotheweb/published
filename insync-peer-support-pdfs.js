@@ -5,8 +5,10 @@
  *   InSync (*.insynchcs.com) - open a patient's Facesheet, click the bookmark.
  *     Downloads that patient's last HOW_MANY notes of VISIT_TYPE.
  *
- *   Serenity Ops Portal (portal.linksnetwork.com) - click the bookmark on any
- *     portal page. A box asks which client, how many notes and which visit type.
+ *   Serenity Ops Portal (portal.linksnetwork.com) - open the Peer Report page,
+ *     click the bookmark. No questions: for every client card that says
+ *     "Reporting available", it downloads that client's last HOW_MANY notes of
+ *     VISIT_TYPE, taken from the session notes already loaded on the page.
  *
  * This file is loaded by a small bookmarklet, so any change committed here
  * is picked up the next time the bookmark is clicked (GitHub can take up to
@@ -24,16 +26,18 @@
  *   6. GET the temp PDF and save it
  *   In-progress (unsigned) encounters have no PDF yet, so they are skipped.
  *
- * Portal steps (the same calls the Peer Services page makes):
- *   1. GET  /api/peer-services/page        -> all session notes (100 per page)
- *   2. ask: client, how many, visit type
+ * Portal steps:
+ *   1. client cards marked "Reporting available" -> client IDs (from the page)
+ *   2. session notes already shown on the page    -> note IDs (from the page; to
+ *      reach older notes, pick a bigger "Per page" on the portal first)
  *   3. POST /api/peer-services/insync-note-pdf {sessionNoteId} for each note
+ *      (the same call the "View InSync note" button makes)
  *   Notes without a signed InSync PDF yet are skipped.
  */
 (async () => {
   /* ===== Settings ===== */
-  const VISIT_TYPE = 'Peer Support'; // InSync: visit types containing this text (portal: default in the box)
-  const HOW_MANY = 3;                // InSync: how many notes (portal: default in the box)
+  const VISIT_TYPE = 'Peer Support'; // visit types containing this text
+  const HOW_MANY = 3;                // how many notes per patient / client
 
   if (window.__psNotesBusy) { alert('Already downloading, please wait.'); return; }
 
@@ -66,10 +70,6 @@
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
-  const prefs = {
-    get() { try { return JSON.parse(localStorage.getItem('psNotesPrefs') || '{}') || {}; } catch (e) { return {}; } },
-    set(v) { try { localStorage.setItem('psNotesPrefs', JSON.stringify(v)); } catch (e) { /* ignore */ } }
-  };
 
   /* ===== On-page UI (shadow DOM so the site's styles don't interfere) ===== */
   const ui = (() => {
@@ -84,7 +84,7 @@
       '.panel{position:fixed;top:12px;right:12px;z-index:2147483647;background:#fff;border:2px solid #2a6ebb;border-radius:8px;' +
       'padding:10px 14px;font-size:13px;color:#222;box-shadow:0 4px 14px rgba(0,0,0,.25);max-width:400px;line-height:1.45}' +
       '.hd{font-weight:bold;margin-bottom:4px;display:flex;justify-content:space-between;gap:14px}.x{cursor:pointer;color:#666}' +
-      '.ok{color:#1a7f37}.bad{color:#b00}.dim{color:#888}' +
+      '.ok{color:#1a7f37}.bad{color:#b00}.dim{color:#888}.hd2{font-weight:bold;margin-top:6px}' +
       '.ov{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}' +
       '.card{background:#fff;color:#222;border-radius:10px;padding:18px 20px;width:400px;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.3);font-size:14px}' +
       '.card h2{margin:0 0 6px;font-size:17px}.sub{color:#666;font-size:12px;margin-bottom:6px}' +
@@ -137,105 +137,104 @@
    * ===================================================================== */
   async function runPortal() {
     ui.panel('InSync notes');
-    ui.log('Loading your session notes…');
+    const wanted = VISIT_TYPE.toLowerCase();
 
-    // Keep the view the page is showing (e.g. a supervisor viewing a peer).
-    const cur = new URLSearchParams(location.search);
-    const viewParams = new URLSearchParams();
-    ['viewAsPeerId', 'asRole', 'viewAsRoleKey', 'company', 'trainualOverrideEmail'].forEach(k => {
-      if (cur.get(k)) viewParams.set(k, cur.get(k));
+    // React keeps each component's data on its DOM node; read it from there.
+    const fiberOf = el => { const k = el && Object.keys(el).find(x => x.startsWith('__reactFiber$')); return k ? el[k] : null; };
+    const isNote = o => o && typeof o === 'object' && typeof o.id === 'string' && 'sessionDate' in o && 'canViewInSyncPdf' in o;
+    const findInSubtree = (el, test) => {
+      const f0 = fiberOf(el);
+      const q = f0 ? [f0] : [];
+      for (let n = 0; q.length && n < 4000; n++) {
+        const f = q.shift();
+        const pr = f.memoizedProps;
+        if (pr && typeof pr === 'object') for (const k in pr) if (test(pr[k])) return pr[k];
+        if (f.child) q.push(f.child);
+        if (f !== f0 && f.sibling) q.push(f.sibling);
+      }
+      return null;
+    };
+
+    // 1. client cards that say "Reporting available"
+    const clients = [];
+    document.querySelectorAll('article').forEach(card => {
+      const badge = [...card.querySelectorAll('span')].find(sp => /^\s*reporting available\s*$/i.test(sp.textContent));
+      const h = card.querySelector('h3');
+      if (!badge || !h) return;
+      let row = null;
+      for (let f = fiberOf(card), i = 0; f && i < 6 && !row; f = f.return, i++) {
+        const pr = f.memoizedProps;
+        if (pr && pr.row && pr.row.client) row = pr.row;
+      }
+      clients.push({ id: row ? row.client.id : null, name: clean(h.textContent) });
     });
+    if (!clients.length) {
+      const any = document.querySelectorAll('article h3').length;
+      ui.log(any ? 'No client says "Reporting available".' : 'Open the Peer Report page first, then click the bookmark.', 'bad');
+      return;
+    }
+
+    // 2. session notes already loaded on the page (list + table show the same notes)
+    const notes = [], seen = {};
+    document.querySelectorAll('ul[aria-label="Session notes"] > li, table tbody tr').forEach(el => {
+      const n = findInSubtree(el, isNote);
+      if (n && !seen[n.id]) { seen[n.id] = 1; notes.push(n); }
+    });
+    if (!notes.length) { ui.log('No session notes found on the page.', 'bad'); return; }
+    notes.sort((a, b) =>
+      (b.sessionDate || '').localeCompare(a.sessionDate || '') || (b.sessionStartMinutes || 0) - (a.sessionStartMinutes || 0));
+    ui.log(clients.length + ' client' + (clients.length === 1 ? '' : 's') + ' with reporting available, ' +
+      notes.length + ' notes loaded on the page.', 'dim');
+
+    const cur = new URLSearchParams(location.search);
     const pdfParams = new URLSearchParams();
     ['viewAsPeerId', 'asRole'].forEach(k => { if (cur.get(k)) pdfParams.set(k, cur.get(k)); });
 
-    // 1. all session notes
-    const notes = [], seen = {};
-    let assignments = [];
-    for (let page = 1; page <= 200; page++) {
-      const q = new URLSearchParams(viewParams);
-      q.set('sessionNotesPage', String(page));
-      q.set('sessionNotesPageSize', '100');
-      const r = await fetch('/api/peer-services/page?' + q, { cache: 'no-store', credentials: 'same-origin' });
-      if (r.status === 401) throw new Error('your portal session has ended. Sign in again.');
-      let d = null;
-      try { d = await r.json(); } catch (e) { /* not JSON */ }
-      if (!r.ok || !d || d.ok === false) throw new Error((d && d.error) || 'could not load session notes (' + r.status + ')');
-      if (page === 1) assignments = d.assignments || [];
-      const batch = d.recentSessionNotes || [];
-      batch.forEach(n => { if (n && n.id && !seen[n.id]) { seen[n.id] = 1; notes.push(n); } });
-      const pg = d.sessionNotePagination || {};
-      ui.update('Loading your session notes… ' + notes.length + (pg.total ? ' of ' + pg.total : ''));
-      if (!batch.length || !pg.hasMore || page >= (pg.pageCount || 1)) break;
-    }
-
-    // 2. group by client
-    const clients = new Map();
-    assignments.forEach(a => {
-      const c = a && a.client;
-      if (c && c.id) clients.set(c.id, { id: c.id, name: clean([c.firstName, c.lastName].join(' ')) || 'Client', notes: [] });
-    });
-    notes.forEach(n => {
-      const id = n.peerServiceClientId || n.clientName;
-      if (!clients.has(id)) clients.set(id, { id: id, name: clean(n.clientName) || 'Client', notes: [] });
-      const c = clients.get(id);
-      if (n.clientName) c.name = clean(n.clientName);
-      if (n.clientDateOfBirth) c.dob = n.clientDateOfBirth;
-      c.notes.push(n);
-    });
-    const list = [...clients.values()].sort((a, b) => a.name.localeCompare(b.name));
-    if (!list.length) { ui.update('No clients or session notes found on this account.', 'bad'); return; }
-    list.forEach(c => c.notes.sort((a, b) =>
-      (b.sessionDate || '').localeCompare(a.sessionDate || '') || (b.sessionStartMinutes || 0) - (a.sessionStartMinutes || 0)));
-    const nameCount = {};
-    list.forEach(c => { nameCount[c.name] = (nameCount[c.name] || 0) + 1; });
-    ui.update(notes.length + ' session notes loaded.', 'dim');
-
-    // 3. ask
-    const choice = await askPortal(list, nameCount);
-    if (!choice) { ui.log('Cancelled.', 'dim'); return; }
-    prefs.set({ clientId: choice.client.id, count: choice.count, type: choice.type });
-
-    // 4. download
-    const client = choice.client;
-    const typeLc = choice.type.toLowerCase();
-    const matches = client.notes.filter(n =>
-      !typeLc || (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(typeLc));
-    ui.log(client.name + ': ' + matches.length + ' matching note' + (matches.length === 1 ? '' : 's') + '.');
-    if (!matches.length) { ui.log('Nothing to download.', 'bad'); return; }
-
-    let done = 0;
-    for (const n of matches) {
-      if (done >= choice.count) break;
-      const when = usDate(n.sessionDate);
-      if (n.canViewInSyncPdf === false) { ui.log(when + ' – skipped (no signed InSync PDF yet)', 'dim'); continue; }
-      ui.log(when + ' – getting note from InSync…');
-      try {
-        const r = await fetch('/api/peer-services/insync-note-pdf' + (pdfParams.toString() ? '?' + pdfParams : ''), {
-          method: 'POST', cache: 'no-store', credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionNoteId: n.id })
-        });
-        const ct = (r.headers.get('content-type') || '').toLowerCase();
-        if (!r.ok || ct.indexOf('application/pdf') < 0) {
-          let code = '';
-          try { const j = await r.json(); code = (j && (j.code || j.error)) || ''; } catch (e) { /* ignore */ }
-          throw new Error(portalPdfError(r.status, code));
+    // 3. newest HOW_MANY per client
+    let total = 0, short = 0;
+    for (const c of clients) {
+      ui.log(c.name, 'hd2');
+      const mine = notes.filter(n =>
+        (c.id ? n.peerServiceClientId === c.id : clean(n.clientName).toLowerCase() === c.name.toLowerCase()) &&
+        (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted));
+      let done = 0;
+      for (const n of mine) {
+        if (done >= HOW_MANY) break;
+        const when = usDate(n.sessionDate);
+        if (n.canViewInSyncPdf === false) { ui.log(when + ' – skipped (no signed InSync PDF yet)', 'dim'); continue; }
+        ui.log(when + ' – getting note from InSync…');
+        try {
+          const r = await fetch('/api/peer-services/insync-note-pdf' + (pdfParams.toString() ? '?' + pdfParams : ''), {
+            method: 'POST', cache: 'no-store', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionNoteId: n.id })
+          });
+          const ct = (r.headers.get('content-type') || '').toLowerCase();
+          if (!r.ok || ct.indexOf('application/pdf') < 0) {
+            let code = '';
+            try { const j = await r.json(); code = (j && (j.code || j.error)) || ''; } catch (e) { /* ignore */ }
+            throw new Error(portalPdfError(r.status, code));
+          }
+          const buf = await r.arrayBuffer();
+          if (!isPdf(buf)) throw new Error('InSync did not return a readable PDF');
+          saveBlob(new Blob([buf], { type: 'application/pdf' }), c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id));
+          done++;
+          ui.update(when + ' – downloaded ✔', 'ok');
+          await sleep(900);
+        } catch (e) {
+          ui.update(when + ' – skipped (' + e.message + ')', 'dim');
         }
-        const buf = await r.arrayBuffer();
-        if (!isPdf(buf)) throw new Error('InSync did not return a readable PDF');
-        saveBlob(new Blob([buf], { type: 'application/pdf' }),
-          client.name + ' - ' + (choice.type || 'InSync note') + ' - ' + (n.sessionDate || n.id));
-        done++;
-        ui.update(when + ' – downloaded ✔', 'ok');
-        await sleep(900);
-      } catch (e) {
-        ui.update(when + ' – skipped (' + e.message + ')', 'dim');
+      }
+      total += done;
+      if (done < HOW_MANY) {
+        short++;
+        ui.log('Only ' + done + ' of ' + HOW_MANY + ' in the notes loaded on the page.', 'bad');
       }
     }
-    ui.log(done === choice.count
-      ? 'Done – ' + done + ' PDF' + (done === 1 ? '' : 's') + ' downloaded.'
-      : 'Finished – only ' + done + ' of ' + choice.count + ' PDFs could be downloaded.',
-      done === choice.count ? 'ok' : 'bad');
+    ui.log(short
+      ? 'Finished – ' + total + ' PDFs. To reach older notes, choose a bigger "Per page" under Session Notes and run it again.'
+      : 'Done – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client).',
+      short ? 'bad' : 'ok');
   }
 
   function usDate(iso) {
@@ -250,55 +249,6 @@
     if (code === 'insync_note_unavailable') return 'no signed InSync PDF';
     if (code === 'insync_note_context_changed') return 'note changed, reload the page';
     return 'InSync error' + (status ? ' ' + status : '');
-  }
-
-  function askPortal(list, nameCount) {
-    return new Promise(resolve => {
-      const saved = prefs.get();
-      const ov = document.createElement('div');
-      ov.className = 'ov';
-      ov.innerHTML =
-        '<div class="card" role="dialog" aria-label="Download InSync notes">' +
-        '<h2>Download InSync notes</h2><div class="sub">Saves the newest signed notes as PDFs.</div>' +
-        '<label for="c">Client</label><select id="c"></select>' +
-        '<div class="two"><div><label for="n">How many</label><input id="n" type="number" min="1" max="100"></div>' +
-        '<div><label for="t">Visit type contains</label><input id="t" type="text"></div></div>' +
-        '<div class="btns"><button id="x" type="button">Cancel</button><button id="go" class="go" type="button">Download</button></div></div>';
-      const $c = ov.querySelector('#c'), $n = ov.querySelector('#n'), $t = ov.querySelector('#t'), $go = ov.querySelector('#go');
-      const ph = document.createElement('option');
-      ph.value = '';
-      ph.textContent = 'Choose a client…';
-      $c.appendChild(ph);
-      list.forEach(c => {
-        const o = document.createElement('option');
-        o.value = c.id;
-        const last = c.notes[0] ? ', last ' + usDate(c.notes[0].sessionDate) : '';
-        const dob = nameCount[c.name] > 1 && c.dob ? ' (DOB ' + usDate(c.dob) + ')' : '';
-        o.textContent = c.name + dob + '  –  ' + c.notes.length + ' note' + (c.notes.length === 1 ? '' : 's') + last;
-        $c.appendChild(o);
-      });
-      if (list.length === 1) $c.value = list[0].id;
-      else if (saved.clientId && list.some(c => c.id === saved.clientId)) $c.value = saved.clientId;
-      $n.value = saved.count || HOW_MANY;
-      $t.value = typeof saved.type === 'string' ? saved.type : VISIT_TYPE;
-      const sync = () => { $go.disabled = !$c.value; };
-      $c.onchange = sync;
-      sync();
-      const finish = val => { ov.remove(); resolve(val); };
-      ov.querySelector('#x').onclick = () => finish(null);
-      $go.onclick = () => {
-        if (!$c.value) return;
-        const count = Math.max(1, Math.min(100, parseInt($n.value, 10) || HOW_MANY));
-        finish({ client: list.find(c => c.id === $c.value), count: count, type: $t.value.trim() });
-      };
-      ov.addEventListener('keydown', e => {
-        if (e.key === 'Escape') finish(null);
-        if (e.key === 'Enter' && !$go.disabled) $go.onclick();
-        e.stopPropagation();
-      });
-      ui.root.appendChild(ov);
-      ($c.value ? $go : $c).focus();
-    });
   }
 
   /* =====================================================================
