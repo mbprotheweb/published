@@ -24,20 +24,25 @@
  *   4. EncounterNote/GetDefaultNote       -> default note + closed-note file path
  *   5. EncounterNote/LoadDefaultNote      -> viewer iframe with a temp PDF link
  *   6. GET the temp PDF and save it
- *   In-progress (unsigned) encounters have no PDF yet, so they are skipped.
+ *   Steps 2-5 run one note at a time: they go through InSync's login session,
+ *   and running them together could hand back the wrong note. Step 6 (the PDF
+ *   downloads) overlaps with the next note's steps. Unsigned notes are skipped.
  *
  * Portal steps:
  *   1. client cards marked "Reporting available" -> client IDs (from the page)
  *   2. session notes already shown on the page    -> note IDs (from the page; to
  *      reach older notes, pick a bigger "Per page" on the portal first)
  *   3. POST /api/peer-services/insync-note-pdf {sessionNoteId} for each note
- *      (the same call the "View InSync note" button makes)
- *   Notes without a signed InSync PDF yet are skipped.
+ *      (the same call the "View InSync note" button makes). Each takes ~20 s
+ *      because the portal fetches it from InSync, so up to PORTAL_AT_ONCE run
+ *      at the same time. Failures that might be temporary are retried one at a
+ *      time; notes with no signed InSync PDF are replaced by the next older one.
  */
 (async () => {
   /* ===== Settings ===== */
   const VISIT_TYPE = 'Peer Support'; // visit types containing this text
   const HOW_MANY = 3;                // how many notes per patient / client
+  const PORTAL_AT_ONCE = 6;          // portal: PDFs requested at the same time
 
   if (window.__psNotesBusy) { alert('Already downloading, please wait.'); return; }
 
@@ -56,19 +61,45 @@
     const b = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
     return b.length === 4 && b[0] === 37 && b[1] === 80 && b[2] === 68 && b[3] === 70; // "%PDF"
   };
+
+  // Saves go through a short queue so Chrome doesn't drop downloads fired in the same instant.
   const usedNames = {};
+  let saveChain = Promise.resolve();
   function saveBlob(blob, baseName) {
     let name = clean(baseName);
     usedNames[name] = (usedNames[name] || 0) + 1;
     if (usedNames[name] > 1) name += ' (' + usedNames[name] + ')';
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name + '.pdf';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    saveChain = saveChain.then(async () => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name + '.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      await sleep(250);
+    });
+    return saveChain;
+  }
+
+  // Two different notes should never come back as the identical file; flag it if they do.
+  const hashes = {};
+  async function sameAs(buf, label) {
+    try {
+      if (!crypto.subtle) return null;
+      const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map(x => x.toString(16).padStart(2, '0')).join('');
+      if (hashes[h]) return hashes[h];
+      hashes[h] = label;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  // Run tasks with at most `size` going at once.
+  async function pool(items, size, fn) {
+    let i = 0;
+    const worker = async () => { while (i < items.length) { const it = items[i++]; await fn(it); } };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(size, items.length)) }, worker));
   }
 
   /* ===== On-page UI (shadow DOM so the site's styles don't interfere) ===== */
@@ -82,18 +113,9 @@
     root.innerHTML = '<style>' +
       ':host{all:initial}*{box-sizing:border-box;font-family:Arial,Helvetica,sans-serif}' +
       '.panel{position:fixed;top:12px;right:12px;z-index:2147483647;background:#fff;border:2px solid #2a6ebb;border-radius:8px;' +
-      'padding:10px 14px;font-size:13px;color:#222;box-shadow:0 4px 14px rgba(0,0,0,.25);max-width:400px;line-height:1.45}' +
+      'padding:10px 14px;font-size:13px;color:#222;box-shadow:0 4px 14px rgba(0,0,0,.25);max-width:420px;max-height:90vh;overflow:auto;line-height:1.45}' +
       '.hd{font-weight:bold;margin-bottom:4px;display:flex;justify-content:space-between;gap:14px}.x{cursor:pointer;color:#666}' +
-      '.ok{color:#1a7f37}.bad{color:#b00}.dim{color:#888}.hd2{font-weight:bold;margin-top:6px}' +
-      '.ov{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center}' +
-      '.card{background:#fff;color:#222;border-radius:10px;padding:18px 20px;width:400px;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.3);font-size:14px}' +
-      '.card h2{margin:0 0 6px;font-size:17px}.sub{color:#666;font-size:12px;margin-bottom:6px}' +
-      'label{display:block;margin:12px 0 4px;font-weight:bold;font-size:13px}' +
-      'select,input{width:100%;padding:7px 8px;border:1px solid #bbb;border-radius:6px;font-size:14px;background:#fff;color:#222}' +
-      '.two{display:flex;gap:12px}.two>div{flex:1}' +
-      '.btns{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}' +
-      'button{padding:8px 16px;border-radius:6px;border:1px solid #2a6ebb;font-size:14px;cursor:pointer;background:#fff;color:#2a6ebb}' +
-      'button.go{background:#2a6ebb;color:#fff}button:disabled{opacity:.5;cursor:default}' +
+      '.ok{color:#1a7f37}.bad{color:#b00}.dim{color:#888}.warn{color:#a15c00}.hd2{font-weight:bold;margin-top:6px}' +
       '</style>';
     let logEl = null;
     const panel = title => {
@@ -106,19 +128,23 @@
       logEl = p.lastChild;
       root.appendChild(p);
     };
-    const log = (msg, cls) => {
+    const line = (parent, msg, cls) => {
       const d = document.createElement('div');
       d.textContent = msg;
       if (cls) d.className = cls;
-      logEl.appendChild(d);
+      parent.appendChild(d);
+      return d;
     };
-    const update = (msg, cls) => {
-      if (!logEl.lastChild) return log(msg, cls);
-      logEl.lastChild.textContent = msg;
-      logEl.lastChild.className = cls || '';
+    const set = (el, msg, cls) => { el.textContent = msg; el.className = cls || ''; };
+    const log = (msg, cls) => line(logEl, msg, cls);
+    // A titled block whose lines stay together even when work finishes out of order.
+    const group = title => {
+      const g = document.createElement('div');
+      logEl.appendChild(g);
+      line(g, title, 'hd2');
+      return { log: (msg, cls) => line(g, msg, cls) };
     };
-    const remove = () => host.remove();
-    return { root, panel, log, update, remove };
+    return { panel, log, set, group };
   })();
 
   try {
@@ -137,6 +163,7 @@
    * ===================================================================== */
   async function runPortal() {
     ui.panel('InSync notes');
+    const t0 = Date.now();
     const wanted = VISIT_TYPE.toLowerCase();
 
     // React keeps each component's data on its DOM node; read it from there.
@@ -184,56 +211,109 @@
     notes.sort((a, b) =>
       (b.sessionDate || '').localeCompare(a.sessionDate || '') || (b.sessionStartMinutes || 0) - (a.sessionStartMinutes || 0));
     ui.log(clients.length + ' client' + (clients.length === 1 ? '' : 's') + ' with reporting available, ' +
-      notes.length + ' notes loaded on the page.', 'dim');
+      notes.length + ' notes loaded on the page. Getting the PDFs from InSync (about 20 seconds)…', 'dim');
 
     const cur = new URLSearchParams(location.search);
     const pdfParams = new URLSearchParams();
     ['viewAsPeerId', 'asRole'].forEach(k => { if (cur.get(k)) pdfParams.set(k, cur.get(k)); });
 
-    // 3. newest HOW_MANY per client
-    let total = 0, short = 0;
-    for (const c of clients) {
-      ui.log(c.name, 'hd2');
-      const mine = notes.filter(n =>
+    // 3. per client: newest notes first; fetch HOW_MANY, replacing ones that fail
+    const plans = clients.map(c => ({
+      c: c,
+      g: ui.group(c.name),
+      got: 0,
+      retry: [],
+      queue: notes.filter(n =>
         (c.id ? n.peerServiceClientId === c.id : clean(n.clientName).toLowerCase() === c.name.toLowerCase()) &&
-        (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted));
-      let done = 0;
-      for (const n of mine) {
-        if (done >= HOW_MANY) break;
-        const when = usDate(n.sessionDate);
-        if (n.canViewInSyncPdf === false) { ui.log(when + ' – skipped (no signed InSync PDF yet)', 'dim'); continue; }
-        ui.log(when + ' – getting note from InSync…');
-        try {
-          const r = await fetch('/api/peer-services/insync-note-pdf' + (pdfParams.toString() ? '?' + pdfParams : ''), {
-            method: 'POST', cache: 'no-store', credentials: 'same-origin',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionNoteId: n.id })
-          });
-          const ct = (r.headers.get('content-type') || '').toLowerCase();
-          if (!r.ok || ct.indexOf('application/pdf') < 0) {
-            let code = '';
-            try { const j = await r.json(); code = (j && (j.code || j.error)) || ''; } catch (e) { /* ignore */ }
-            throw new Error(portalPdfError(r.status, code));
-          }
-          const buf = await r.arrayBuffer();
-          if (!isPdf(buf)) throw new Error('InSync did not return a readable PDF');
-          saveBlob(new Blob([buf], { type: 'application/pdf' }), c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id));
-          done++;
-          ui.update(when + ' – downloaded ✔', 'ok');
-          await sleep(900);
-        } catch (e) {
-          ui.update(when + ' – skipped (' + e.message + ')', 'dim');
-        }
+        (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted))
+    }));
+    const nextNote = p => {
+      while (p.queue.length) {
+        const n = p.queue.shift();
+        if (n.canViewInSyncPdf === false) { p.g.log(usDate(n.sessionDate) + ' – skipped (no signed InSync PDF yet)', 'dim'); continue; }
+        return n;
       }
-      total += done;
-      if (done < HOW_MANY) {
-        short++;
-        ui.log('Only ' + done + ' of ' + HOW_MANY + ' in the notes loaded on the page.', 'bad');
+      return null;
+    };
+
+    // Progress per note, kept apart from the page's own note objects.
+    const st = new Map();
+    const stOf = n => { if (!st.has(n.id)) st.set(n.id, {}); return st.get(n.id); };
+
+    async function getPdf(p, n) {
+      const when = usDate(n.sessionDate);
+      const s = stOf(n);
+      if (!s.line) s.line = p.g.log(when + ' – getting note from InSync…');
+      else ui.set(s.line, when + ' – trying again…');
+      let r;
+      try {
+        r = await fetch('/api/peer-services/insync-note-pdf' + (pdfParams.toString() ? '?' + pdfParams : ''), {
+          method: 'POST', cache: 'no-store', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionNoteId: n.id })
+        });
+      } catch (e) {
+        return fail(p, n, 'network error', true);
       }
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      if (!r.ok || ct.indexOf('application/pdf') < 0) {
+        let code = '';
+        try { const j = await r.json(); code = (j && (j.code || j.error)) || ''; } catch (e) { /* ignore */ }
+        const final = r.status === 401 || r.status === 403 || r.status === 404 ||
+          code === 'insync_note_unavailable' || code === 'insync_note_context_changed';
+        return fail(p, n, portalPdfError(r.status, code), !final);
+      }
+      const buf = await r.arrayBuffer();
+      if (!isPdf(buf)) return fail(p, n, 'InSync did not return a readable PDF', true);
+      p.got++;
+      const dup = await sameAs(buf, p.c.name + ' ' + when);
+      saveBlob(new Blob([buf], { type: 'application/pdf' }), p.c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id));
+      ui.set(s.line, when + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
     }
+    function fail(p, n, msg, mayRetry) {
+      const s = stOf(n);
+      if (mayRetry && !s.retried) {
+        s.retried = true;
+        p.retry.push(n);
+        ui.set(s.line, usDate(n.sessionDate) + ' – will try again (' + msg + ')', 'dim');
+        return 'retry';
+      }
+      ui.set(s.line, usDate(n.sessionDate) + ' – skipped (' + msg + ')', 'dim');
+      return 'skip';
+    }
+
+    // Rounds: everything that's needed goes out at once; after a temporary
+    // failure, the next round goes one at a time in case InSync was overloaded.
+    let oneAtATime = false;
+    for (let round = 0; round < 20; round++) {
+      const jobs = [];
+      plans.forEach(p => {
+        let need = HOW_MANY - p.got;
+        while (need > 0) {
+          const n = p.retry.shift() || nextNote(p);
+          if (!n) break;
+          jobs.push({ p: p, n: n });
+          need--;
+        }
+      });
+      if (!jobs.length) break;
+      let retries = 0;
+      await pool(jobs, oneAtATime ? 1 : PORTAL_AT_ONCE, async j => {
+        if (await getPdf(j.p, j.n) === 'retry') retries++;
+      });
+      oneAtATime = retries > 0;
+    }
+    await saveChain;
+
+    let total = 0, short = 0;
+    plans.forEach(p => {
+      total += p.got;
+      if (p.got < HOW_MANY) { short++; p.g.log('Only ' + p.got + ' of ' + HOW_MANY + ' in the notes loaded on the page.', 'bad'); }
+    });
+    const secs = Math.round((Date.now() - t0) / 1000);
     ui.log(short
-      ? 'Finished – ' + total + ' PDFs. To reach older notes, choose a bigger "Per page" under Session Notes and run it again.'
-      : 'Done – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client).',
+      ? 'Finished in ' + secs + ' s – ' + total + ' PDFs. To reach older notes, choose a bigger "Per page" under Session Notes and run it again.'
+      : 'Done in ' + secs + ' s – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client).',
       short ? 'bad' : 'ok');
   }
 
@@ -257,6 +337,7 @@
   async function runInSync() {
     const $ = window.jQuery;
     ui.panel(VISIT_TYPE + ' notes');
+    const t0 = Date.now();
 
     const base = (window.BaseURL || (location.origin + '/')).replace(/\/?$/, '/');
     const post = (path, data, opts) => new Promise((resolve, reject) => {
@@ -309,8 +390,8 @@
       return { rows: rows, total: total };
     }
 
-    // 2-6. one encounter -> PDF blob
-    async function getNotePdf(enc) {
+    // 2-5. one encounter -> temp PDF link (these steps run one note at a time)
+    async function getNotePdfUrl(enc) {
       const ra = await postJSON('CommonFunctions/SetChartRestrictionSession',
         { ProviderId: +enc.providerId, EncounterId: +enc.eid });
       if (ra && !ra.NoRestriction && ra.ViewAccess > 0) throw new Error('restricted encounter');
@@ -349,15 +430,28 @@
       }
       if (!pdfUrl) throw new Error('no PDF, note may not be closed');
       const u = new URL(pdfUrl, location.href);
-      const r = await fetch(location.origin + u.pathname + u.search, { credentials: 'same-origin' });
-      if (!r.ok) throw new Error('PDF download failed (' + r.status + ')');
-      const buf = await r.arrayBuffer();
-      if (!isPdf(buf)) throw new Error('response was not a PDF');
-      return new Blob([buf], { type: 'application/pdf' });
+      return location.origin + u.pathname + u.search;
+    }
+
+    // 6. temp PDF -> file (runs in the background while the next note is prepared)
+    async function downloadPdf(enc, url, line) {
+      try {
+        const r = await fetch(url, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error('PDF download failed (' + r.status + ')');
+        const buf = await r.arrayBuffer();
+        if (!isPdf(buf)) throw new Error('response was not a PDF');
+        const dup = await sameAs(buf, enc.dateText);
+        saveBlob(new Blob([buf], { type: 'application/pdf' }), patient + ' - ' + VISIT_TYPE + ' - ' + (enc.dateIso || enc.eid));
+        ui.set(line, enc.dateText + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
+        return true;
+      } catch (e) {
+        ui.set(line, enc.dateText + ' – skipped (' + e.message + ')', 'dim');
+        return false;
+      }
     }
 
     ui.log('Reading encounter list…');
-    let size = 50, list;
+    let size = 20, list;
     for (;;) {
       list = await getEncounters(size);
       const hits = list.rows.filter(r => r.eid && r.type.toLowerCase().includes(wanted) && !r.inProgress);
@@ -370,23 +464,28 @@
       return;
     }
 
-    let done = 0;
-    for (const enc of candidates) {
-      if (done >= HOW_MANY) break;
-      if (enc.inProgress) { ui.log(enc.dateText + ' – skipped (in progress, not signed)', 'dim'); continue; }
-      ui.log(enc.dateText + ' – getting note…');
-      try {
-        const blob = await getNotePdf(enc);
-        saveBlob(blob, patient + ' - ' + VISIT_TYPE + ' - ' + (enc.dateIso || enc.eid));
-        done++;
-        ui.update(enc.dateText + ' – downloaded ✔', 'ok');
-        await sleep(900);
-      } catch (e) {
-        ui.update(enc.dateText + ' – skipped (' + e.message + ')', 'dim');
+    let done = 0, idx = 0;
+    while (done < HOW_MANY && idx < candidates.length) {
+      const downloads = [];
+      while (done + downloads.length < HOW_MANY && idx < candidates.length) {
+        const enc = candidates[idx++];
+        if (enc.inProgress) { ui.log(enc.dateText + ' – skipped (in progress, not signed)', 'dim'); continue; }
+        const line = ui.log(enc.dateText + ' – getting note…');
+        try {
+          const url = await getNotePdfUrl(enc);
+          ui.set(line, enc.dateText + ' – downloading…');
+          downloads.push(downloadPdf(enc, url, line));
+        } catch (e) {
+          ui.set(line, enc.dateText + ' – skipped (' + e.message + ')', 'dim');
+        }
       }
+      done += (await Promise.all(downloads)).filter(Boolean).length;
+      if (!downloads.length) break;
     }
+    await saveChain;
+    const secs = Math.round((Date.now() - t0) / 1000);
     ui.log(done === HOW_MANY
-      ? 'Done – ' + done + ' PDFs downloaded.'
+      ? 'Done in ' + secs + ' s – ' + done + ' PDFs downloaded.'
       : 'Finished – only ' + done + ' of ' + HOW_MANY + ' PDFs could be downloaded.',
       done === HOW_MANY ? 'ok' : 'bad');
   }
