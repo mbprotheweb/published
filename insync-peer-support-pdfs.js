@@ -10,9 +10,10 @@
  *     VISIT_TYPE, taken from the session notes already loaded on the page.
  *
  *   Dragon (admindragon.com) - click the bookmark on any Dragon page. Exports
- *     all HCBS goals with their objectives as hcbs-goals-<date>.json (also
- *     copied to the clipboard). On Goals > HCBS Goals it uses the filters set
- *     there. (Formerly the separate "Export HCBS Goals" bookmarklet.)
+ *     all HCBS goals with their objectives as "<worker's name>.json", named as
+ *     the Dragon top bar shows the signed-in worker (also copied to the
+ *     clipboard). On Goals > HCBS Goals it uses the filters set there.
+ *     (Formerly the separate "Export HCBS Goals" bookmarklet.)
  *
  * This file is loaded by a small bookmarklet, so any change committed here
  * is picked up the next time the bookmark is clicked (GitHub can take up to
@@ -178,7 +179,8 @@
    * Dragon (admindragon.com): export all HCBS goals with their objectives
    * Same as the "Export HCBS Goals" bookmarklet: from any Dragon page it
    * exports every goal; on Goals > HCBS Goals it uses the filters set there.
-   * Downloads hcbs-goals-<date>.json and copies the same JSON to the clipboard.
+   * Downloads "<worker's name>.json" (hcbs-goals-<date>.json if the name isn't
+   * on the page) and copies the same JSON to the clipboard.
    * ===================================================================== */
   async function runDragon() {
     const BASE = location.origin;
@@ -300,7 +302,10 @@
 
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
-      a.download = `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
+      // Named after the worker signed in to Dragon, as the top bar shows it (e.g. "SUSSMAN SHLOIMY.json").
+      const who = document.querySelector('.dragon-topbar-username') || doc.querySelector('.dragon-topbar-username');
+      const worker = who ? clean(who.getAttribute('title') || who.textContent) : '';
+      a.download = worker ? `${worker}.json` : `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 
