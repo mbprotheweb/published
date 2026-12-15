@@ -39,9 +39,14 @@
  *      are retried once, one at a time.
  *   4. Notes not in InSync yet (e.g. "Not Started", "Correction awaiting
  *      delivery"), or whose InSync PDF can't be loaded: a PDF is built in the
- *      browser from the note on the page, with the same sections as the InSync
- *      note. It says at the top, and in the file name, that it is not the
- *      signed InSync note.
+ *      browser from the note on the page, laid out like the InSync encounter
+ *      printout so pss-crm's import reads it the same way. It says at the top,
+ *      and in the file name, that it is not the signed InSync note.
+ *   5. A client none of whose notes came from InSync also gets their last
+ *      signed note, for the treatment plan's goals (only InSync's PDF has
+ *      them). It's looked for in the notes on the page first; if none is
+ *      there, older notes are loaded from the portal, 100 at a time, until
+ *      one is found.
  */
 (async () => {
   /* ===== Settings ===== */
@@ -207,10 +212,14 @@
     }
 
     // 2. session notes already loaded on the page (list + table show the same notes)
-    const notes = [], seen = {};
+    const notes = [], seen = {}, shownStatus = new Map();
     document.querySelectorAll('ul[aria-label="Session notes"] > li, table tbody tr').forEach(el => {
       const n = findInSubtree(el, isNote);
       if (n && !seen[n.id]) { seen[n.id] = 1; notes.push(n); }
+      // The InSync status as the row shows it ("Not Started"), for the built PDF's banner.
+      const label = [...el.querySelectorAll('p')].find(x => /^\s*InSync Status\s*$/i.test(x.textContent));
+      const shown = label && label.nextElementSibling && label.nextElementSibling.querySelector('span');
+      if (n && shown && shown.textContent.trim() && !shownStatus.has(n.id)) shownStatus.set(n.id, shown.textContent.trim());
     });
     if (!notes.length) { ui.log('No session notes found on the page.', 'bad'); return; }
     notes.sort((a, b) =>
@@ -222,17 +231,19 @@
     const pdfParams = new URLSearchParams();
     ['viewAsPeerId', 'asRole'].forEach(k => { if (cur.get(k)) pdfParams.set(k, cur.get(k)); });
 
-    // 3. per client: newest notes first; fetch HOW_MANY, replacing ones that fail
+    // 3. per client: the newest HOW_MANY notes
+    const isClients = (c, n) =>
+      (c.id ? n.peerServiceClientId === c.id : clean(n.clientName).toLowerCase() === c.name.toLowerCase()) &&
+      (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted);
     const plans = clients.map(c => ({
       c: c,
       g: ui.group(c.name),
       got: 0,
       fromInSync: 0,
       built: 0,
+      goals: null,
       retry: [],
-      queue: notes.filter(n =>
-        (c.id ? n.peerServiceClientId === c.id : clean(n.clientName).toLowerCase() === c.name.toLowerCase()) &&
-        (n.derivedEncounterTypeLabel || 'Peer Support').toLowerCase().includes(wanted))
+      queue: notes.filter(n => isClients(c, n))
     }));
     const nextNote = p => p.queue.shift() || null;
 
@@ -240,11 +251,8 @@
     const st = new Map();
     const stOf = n => { if (!st.has(n.id)) st.set(n.id, {}); return st.get(n.id); };
 
-    async function getPdf(p, n) {
-      const when = usDate(n.sessionDate);
-      const s = stOf(n);
-      if (!s.line) s.line = p.g.log(when + ' – getting note from InSync…');
-      else ui.set(s.line, when + ' – trying again…');
+    // The signed InSync PDF of a note: { buf } or { msg, final } (final: no use trying again).
+    async function fetchInSync(n) {
       let r;
       try {
         r = await fetch('/api/peer-services/insync-note-pdf' + (pdfParams.toString() ? '?' + pdfParams : ''), {
@@ -253,23 +261,35 @@
           body: JSON.stringify({ sessionNoteId: n.id })
         });
       } catch (e) {
-        return fail(p, n, 'network error', true);
+        return { msg: 'network error', final: false };
       }
       const ct = (r.headers.get('content-type') || '').toLowerCase();
       if (!r.ok || ct.indexOf('application/pdf') < 0) {
         let code = '';
         try { const j = await r.json(); code = (j && (j.code || j.error)) || ''; } catch (e) { /* ignore */ }
-        const final = r.status === 401 || r.status === 403 || r.status === 404 ||
-          code === 'insync_note_unavailable' || code === 'insync_note_context_changed';
-        return fail(p, n, portalPdfError(r.status, code), !final);
+        return { msg: portalPdfError(r.status, code), final: r.status === 401 || r.status === 403 || r.status === 404 ||
+          code === 'insync_note_unavailable' || code === 'insync_note_context_changed' };
       }
       const buf = await r.arrayBuffer();
-      if (!isPdf(buf)) return fail(p, n, 'InSync did not return a readable PDF', true);
-      p.got++;
-      p.fromInSync++;
+      return isPdf(buf) ? { buf: buf } : { msg: 'InSync did not return a readable PDF', final: false };
+    }
+    async function saveInSync(p, n, buf, line, prefix) {
+      const when = usDate(n.sessionDate);
       const dup = await sameAs(buf, p.c.name + ' ' + when);
       saveBlob(new Blob([buf], { type: 'application/pdf' }), p.c.name + ' - ' + VISIT_TYPE + ' - ' + (n.sessionDate || n.id));
-      ui.set(s.line, when + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
+      ui.set(line, prefix + when + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
+    }
+
+    async function getPdf(p, n) {
+      const when = usDate(n.sessionDate);
+      const s = stOf(n);
+      if (!s.line) s.line = p.g.log(when + ' – getting note from InSync…');
+      else ui.set(s.line, when + ' – trying again…');
+      const res = await fetchInSync(n);
+      if (!res.buf) return fail(p, n, res.msg, !res.final);
+      p.got++;
+      p.fromInSync++;
+      await saveInSync(p, n, res.buf, s.line, '');
     }
     function fail(p, n, msg, mayRetry) {
       const s = stOf(n);
@@ -287,7 +307,7 @@
       const s = stOf(n), when = usDate(n.sessionDate);
       if (!s.line) s.line = p.g.log(when + ' – building PDF from the portal…');
       try {
-        const status = prettyStatus(n);
+        const status = shownStatus.get(n.id) || prettyStatus(n);
         const banner = notInSync
           ? 'NOT YET IN INSYNC (InSync status: ' + status + '). Built from the note as submitted in the Serenity Ops Portal; this is not the signed InSync note.'
           : 'PORTAL COPY (' + why + '). Built from the note as submitted in the Serenity Ops Portal; this is not the signed InSync note.';
@@ -326,19 +346,74 @@
       });
       oneAtATime = retries > 0;
     }
+
+    // 4. A client with no signed InSync note among those: also their last signed
+    //    one, for the treatment plan's goals (only InSync's PDF has them). Looked
+    //    for in the notes on the page first, then further back, a page at a time.
+    const needGoals = plans.filter(p => p.fromInSync === 0 && p.got > 0);
+    if (needGoals.length) {
+      const known = new Map(notes.map(n => [n.id, n]));
+      const signedOf = p => [...known.values()]
+        .filter(n => isClients(p.c, n) && n.canViewInSyncPdf !== false && !st.has(n.id))
+        .sort((a, b) => (b.sessionDate || '').localeCompare(a.sessionDate || '') || (b.sessionStartMinutes || 0) - (a.sessionStartMinutes || 0));
+      const viewParams = new URLSearchParams();
+      ['viewAsPeerId', 'asRole', 'viewAsRoleKey', 'company', 'trainualOverrideEmail'].forEach(k => { if (cur.get(k)) viewParams.set(k, cur.get(k)); });
+      let searching = null;
+      for (let page = 1; page <= 100 && needGoals.some(p => !signedOf(p).length); page++) {
+        if (!searching) searching = ui.log('Looking further back for a signed note…', 'dim');
+        const q = new URLSearchParams(viewParams);
+        q.set('sessionNotesPage', String(page));
+        q.set('sessionNotesPageSize', '100');
+        let d = null;
+        try {
+          const r = await fetch('/api/peer-services/page?' + q, { cache: 'no-store', credentials: 'same-origin' });
+          d = await r.json();
+          if (!r.ok || !d || d.ok === false) d = null;
+        } catch (e) { d = null; }
+        if (!d) { ui.set(searching, 'Could not load older session notes from the portal.', 'bad'); break; }
+        const batch = d.recentSessionNotes || [];
+        batch.forEach(n => { if (n && n.id && !known.has(n.id)) known.set(n.id, n); });
+        const pg = d.sessionNotePagination || {};
+        ui.set(searching, 'Looking further back for a signed note… ' + known.size + (pg.total ? ' of ' + pg.total : '') + ' notes checked', 'dim');
+        if (!batch.length || !pg.hasMore || page >= (pg.pageCount || 1)) break;
+      }
+      if (searching) ui.set(searching, 'Checked ' + known.size + ' notes for signed ones.', 'dim');
+
+      await pool(needGoals, PORTAL_AT_ONCE, async p => {
+        const tryList = signedOf(p).slice(0, 3);
+        const lineEl = p.g.log('Last signed note (for the goals): ' + (tryList.length ? 'getting it from InSync…' : 'none found'),
+          tryList.length ? '' : 'bad');
+        for (const n of tryList) {
+          stOf(n);
+          ui.set(lineEl, 'Last signed note (for the goals): ' + usDate(n.sessionDate) + ' – getting it from InSync…');
+          let res = await fetchInSync(n);
+          if (!res.buf && !res.final) res = await fetchInSync(n);
+          if (res.buf) {
+            p.goals = n;
+            await saveInSync(p, n, res.buf, lineEl, 'Last signed note (for the goals): ');
+            return;
+          }
+          ui.set(lineEl, 'Last signed note (for the goals): ' + usDate(n.sessionDate) + ' – ' + res.msg, 'dim');
+        }
+        if (tryList.length) p.g.log('No signed note with goals could be downloaded.', 'bad');
+      });
+    }
     await saveChain;
 
-    let total = 0, short = 0, built = 0;
+    let total = 0, short = 0, built = 0, goals = 0;
     plans.forEach(p => {
       total += p.got;
       built += p.built;
+      if (p.goals) { total++; goals++; }
       if (p.got < HOW_MANY) { short++; p.g.log('Only ' + p.got + ' of ' + HOW_MANY + ' in the notes loaded on the page.', 'bad'); }
     });
     const secs = Math.round((Date.now() - t0) / 1000);
+    const extra = [
+      built ? built + ' built from the portal because InSync has no PDF of them yet' : '',
+      goals ? goals + ' last signed note' + (goals === 1 ? '' : 's') + ' added for the goals' : ''].filter(Boolean).join('; ');
     ui.log(short
       ? 'Finished in ' + secs + ' s – ' + total + ' PDFs. To reach older notes, choose a bigger "Per page" under Session Notes and run it again.'
-      : 'Done in ' + secs + ' s – ' + total + ' PDFs downloaded (' + HOW_MANY + ' per client' +
-        (built ? '; ' + built + ' built from the portal because InSync has no PDF of them yet' : '') + ').',
+      : 'Done in ' + secs + ' s – ' + total + ' PDFs downloaded' + (extra ? ' (' + extra + ')' : '') + '.',
       short ? 'bad' : 'ok');
   }
 
@@ -353,7 +428,15 @@
     return t || 'Not in InSync';
   }
 
-  /* ===== Note -> PDF (same sections as the InSync note) ===== */
+  /* ===== Note -> PDF, laid out like the InSync encounter printout =====
+   * pss-crm's import (src/utils/portalPrints/blocEncounter.ts) reads it the same
+   * way as a printout from InSync: the Patient / Visit / Encounter columns and the
+   * Start / End Time line before "Note of Session"; each section's label on a line
+   * of its own, in InSync's order; the interventions' names beside their label and
+   * a "Name: ..." line for each; "Diagnosis" after the Plan, where the note ends;
+   * "Patient: ... Visit: ..." at the top of every later page and "Page N / M" at
+   * the bottom of every page (both left out of the note when it's read). There is
+   * no treatment plan in it (the portal has none): the goals come from a signed note. */
   function notePdf(n, clientName, banner) {
     const pad = x => String(x).padStart(2, '0');
     const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(n.sessionDate || '');
@@ -364,62 +447,76 @@
       return pad(t.getMonth() + 1) + '/' + pad(t.getDate()) + '/' + t.getFullYear() + ' ' + pad(h % 12 || 12) + ':' + pad(t.getMinutes()) + ' ' + (h < 12 ? 'AM' : 'PM');
     };
     const visit = d ? d[2] + '/' + d[3] + '/' + d[1] : (n.sessionDate || '');
-    const dob = /^(\d{4})-(\d{2})-(\d{2})/.exec(n.clientDateOfBirth || '');
+    const b = /^(\d{4})-(\d{2})-(\d{2})/.exec(n.clientDateOfBirth || '');
+    const dob = b ? b[2] + '/' + b[3] + '/' + b[1] : '';
     const dur = n.durationMinutes;
+    const type = n.derivedEncounterTypeLabel || VISIT_TYPE;
     const NAMES = { NON_ENGLISH: 'Other than English', IN_PERSON: 'In Person', CLIENT_HOME: 'Client Home' };
     const words = v => NAMES[v] || String(v || '').replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
     const place = [n.locationStreetAddress, n.locationCity, [n.locationState, n.locationPostalCode].filter(Boolean).join(' ')]
       .filter(Boolean).join(', ') || n.locationText || words(n.locationCategory);
+    const paras = text => String(text || '').split(/\n+/).map(t => t.trim()).filter(Boolean);
 
-    const B = [];   // blocks: { runs: [[text, bold]], size, gap, color, indent }
-    const add = (runs, size, gap, color, indent) => B.push({ runs: runs, size: size || 10, gap: gap || 0, color: color, indent: indent || 0 });
-    const kv = (label, value) => { if (value) add([[label + ': ', 1], [String(value), 0]], 10, 1); };
-    const section = (label, text) => {
-      if (!text) return;
-      add([[label, 1]], 10.5, 9);
-      String(text).split(/\n+/).forEach((para, i) => { if (para.trim()) add([[para.trim(), 0]], 10, i ? 4 : 3); });
-    };
+    const L = 50, C2 = 232, C3 = 392, R = 545;
+    const B = [];     // blocks: { cells: [{ x, w, paras: [runs] }], size, gap, color }; runs: [[text, bold]]
+    const line = (runs, size, gap, color, x) => B.push({ cells: [{ x: x || L, w: R - (x || L), paras: [runs] }], size: size, gap: gap, color: color });
+    const label = (text, gap) => line([[text, 1]], 10, gap == null ? 10 : gap);
+    const text = (t, gap) => paras(t).forEach((para, i) => line([[para, 0]], 10, i ? 4 : 3));
+    const section = (name, t) => { if (paras(t).length) { label(name); text(t); } };
 
-    add([[banner, 1]], 9.5, 0, '0.62 0.1 0.1');
-    add([['Note of Session', 1]], 15, 12);
-    add([[n.derivedEncounterTypeLabel || VISIT_TYPE, 0]], 10, 2, '0.35 0.35 0.35');
-    add([['', 0]], 6, 4);
-    kv('Client', clientName);
-    kv('DOB', dob ? dob[2] + '/' + dob[3] + '/' + dob[1] : '');
-    kv('Visit Date', visit);
-    kv('Start Time', at(n.sessionStartMinutes));
-    kv('End Time', dur != null ? at((n.sessionStartMinutes || 0) + dur) : '');
-    kv('Total Time', dur != null ? Math.floor(dur / 60) + ' hr ' + (dur % 60) + ' min' : '');
-    kv('Peer', n.peerName);
-    kv('Session', [words(n.sessionLanguageCategory), words(n.sessionMode), words(n.locationCategory)].filter(Boolean).join(' / ') + (n.isOffsite ? ' / Off-site' : ''));
-    section('Persons Present:', n.personsPresent);
+    if (n.companyName) line([[n.companyName, 1]], 12, 0);
+    line([[banner, 1]], 9, n.companyName ? 6 : 0, '0.62 0.1 0.1');
+    B.push({ size: 10, gap: 14, cells: [
+      { x: L, w: C2 - L - 18, paras: [[['Patient Details', 1]]] },
+      { x: C2, w: C3 - C2 - 18, paras: [[['Visit Details', 1]]] },
+      { x: C3, w: R - C3, paras: [[['Encounter Details', 1]]] }] });
+    B.push({ size: 9, gap: 4, cells: [
+      { x: L, w: C2 - L - 18, paras: [[['Name: ', 1], [clientName, 0]]].concat(dob ? [[['DOB: ', 1], [dob, 0]]] : []) },
+      { x: C2, w: C3 - C2 - 18, paras: [[['Visit Date: ', 1], [visit, 0]]] },
+      { x: C3, w: R - C3, paras: [[['Encounter Type: ', 1], [type, 0]]] }] });
+    B.push({ size: 9, gap: 8, cells: [
+      { x: L, w: C2 - L - 18, paras: [[['Start Time: ', 1], [at(n.sessionStartMinutes), 0]]] },
+      { x: C2, w: C3 - C2 - 18, paras: [[['End Time: ', 1], [dur != null ? at((n.sessionStartMinutes || 0) + dur) : '', 0]]] },
+      { x: C3, w: R - C3, paras: [[['Total Time: ', 1], [dur != null ? Math.floor(dur / 60) + ' hr ' + (dur % 60) + ' min' : '', 0]]] }] });
+    line([['Note of Session', 1]], 13, 14);
+    line([[type, 0]], 9, 2, '0.35 0.35 0.35');
+    line([[[words(n.sessionLanguageCategory), words(n.sessionMode), words(n.locationCategory)].filter(Boolean).join(' / ') +
+      (n.isOffsite ? ' / Off-site' : '') + (n.peerName ? ' – Peer: ' + n.peerName : ''), 0]], 9, 1, '0.35 0.35 0.35');
+    if (n.personsPresent) B.push({ size: 10, gap: 10, cells: [
+      { x: L, w: C2 - L - 18, paras: [[['Persons Present:', 1]]] },
+      { x: C2, w: R - C2, paras: [[[n.personsPresent, 0]]] }] });
     section('Location of Meeting:', place);
     section('Justification for Offsite Delivery:', n.offsiteJustification);
     section('Focus of the meeting:', n.focusOfMeeting);
     section('What activities took place, and for how long?', n.activitiesSummary);
     const iv = Array.isArray(n.interventions) ? n.interventions.filter(x => x && (x.label || x.details)) : [];
-    if (iv.length || n.interventionDetails) {
-      add([['Peer Support Interventions:', 1]], 10.5, 9);
-      if (iv.length) {
-        add([[iv.map(x => x.label).filter(Boolean).join(', '), 0]], 10, 3);
-        iv.forEach(x => { if (x.details) add([[(x.label || 'Intervention') + ': ', 1], [x.details, 0]], 10, 5); });
-      } else {
-        String(n.interventionDetails).split(/\n+/).forEach((para, i) => { if (para.trim()) add([[para.trim(), 0]], 10, i ? 4 : 3); });
-      }
+    if (iv.length) {
+      B.push({ size: 10, gap: 10, cells: [
+        { x: L, w: C2 - L - 18, paras: [[['Peer Support Interventions:', 1]]] },
+        { x: C2, w: R - C2, paras: [[[iv.map(x => x.label).filter(Boolean).join(', '), 0]]] }] });
+      iv.forEach((x, i) => { if (x.details) line([[(x.label || 'Intervention') + ': ', 1], [x.details, 0]], 10, i ? 5 : 3); });
+    } else if (n.interventionDetails) {
+      section('Peer Support Interventions:', n.interventionDetails);
     }
     section("Patient's Response/Content:", n.patientResponse);
     section('Plan:', n.nextPlan);
+    // Where the note ends, as on the InSync printout.
+    label('Diagnosis', 16);
+    line([['Not in this copy: it was built from the Serenity Ops Portal, which has no diagnosis or treatment plan. ' +
+      'The treatment plan and its goals are on the signed InSync notes.', 0]], 9, 3, '0.35 0.35 0.35');
     if (n.submittedAt) {
       const t = new Date(n.submittedAt);
-      add([['Submitted in the Serenity Ops Portal' + (n.peerName ? ' by ' + n.peerName : '') + ' on ' +
-        (isNaN(t) ? n.submittedAt : t.toLocaleString('en-US')), 0]], 8.5, 16, '0.35 0.35 0.35');
+      line([['Submitted in the Serenity Ops Portal' + (n.peerName ? ' by ' + n.peerName : '') + ' on ' +
+        (isNaN(t) ? n.submittedAt : t.toLocaleString('en-US')) + '.', 0]], 9, 6, '0.35 0.35 0.35');
     }
 
-    const header = clientName + ' ' + '–' + ' Visit ' + visit + ' (' + (n.derivedEncounterTypeLabel || VISIT_TYPE) + ')';
-    return makePdf(clientName + ' ' + visit, B, header, 'Serenity Ops Portal copy ' + '–' + ' not the signed InSync note');
+    const header = [
+      { x: L, w: 260, text: 'Patient: ' + clientName + (dob ? ' - ' + dob : '') },
+      { x: 330, w: R - 330, text: 'Visit: ' + visit + ' (' + VISIT_TYPE + ')' }];
+    return makePdf(clientName + ' ' + visit, B, header, 'Serenity Ops Portal copy - not the signed InSync note');
   }
 
-  /* ===== Minimal PDF writer: A4, Helvetica, wrapped text, page numbers ===== */
+  /* ===== Minimal PDF writer: A4, Helvetica, wrapped text in columns, page numbers ===== */
   function makePdf(title, blocks, header, footer) {
     const HELV = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
     const HELV_B = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
@@ -441,24 +538,13 @@
       }
       return out;
     };
-    const hex = bytes => '<' + bytes.map(b => (b < 16 ? '0' : '') + b.toString(16)).join('') + '>';
-    const measure = (bytes, bold, size) => bytes.reduce((w, b) => w + width[bold ? 1 : 0][b], 0) * size / 1000;
+    const hex = bytes => '<' + bytes.map(x => (x < 16 ? '0' : '') + x.toString(16)).join('') + '>';
+    const measure = (bytes, bold, size) => bytes.reduce((w, x) => w + width[bold ? 1 : 0][x], 0) * size / 1000;
 
-    const PW = 595, PH = 842, L = 50, R = 545, TOP = 792, BOTTOM = 64;
-    const pages = [];
-    let ops, y;
-    const newPage = () => { ops = []; pages.push(ops); y = TOP; };
-    newPage();
-    const text = (x, yy, size, bold, bytes, color) => {
-      ops.push((color || '0 0 0') + ' rg BT /' + (bold ? 'F2' : 'F1') + ' ' + size + ' Tf 1 0 0 1 ' +
-        x.toFixed(2) + ' ' + yy.toFixed(2) + ' Tm ' + hex(bytes) + ' Tj ET');
-    };
-
-    blocks.forEach(blk => {
-      const size = blk.size, lh = size * 1.32, maxW = R - L - blk.indent;
-      // words with their font; a word too long for a line is cut into pieces
+    // A paragraph's runs -> lines that fit `maxW`, each a list of { b: bytes, bold, sp } words.
+    const wrap = (runs, size, maxW) => {
       const toks = [];
-      blk.runs.forEach(([t, bold]) => {
+      runs.forEach(([t, bold]) => {
         const all = String(t).split(/ +/).filter(Boolean), trailing = / $/.test(t);
         all.forEach((w, i) => {
           let bytes = enc(w);
@@ -472,44 +558,65 @@
         });
       });
       const lines = [];
-      let line = [], lw = 0;
+      let cur = [], lw = 0;
       toks.forEach(tk => {
         const w = measure(tk.b, tk.bold, size);
-        const spW = line.length && line[line.length - 1].sp ? measure([32], line[line.length - 1].bold, size) : 0;
-        if (line.length && lw + spW + w > maxW) { lines.push(line); line = []; lw = 0; }
-        lw += (line.length ? (line[line.length - 1].sp ? measure([32], line[line.length - 1].bold, size) : 0) : 0) + w;
-        line.push(tk);
+        const prev = cur[cur.length - 1];
+        const spW = prev && prev.sp ? measure([32], prev.bold, size) : 0;
+        if (cur.length && lw + spW + w > maxW) { lines.push(cur); cur = []; lw = 0; }
+        lw += (cur.length ? spW : 0) + w;
+        cur.push(tk);
       });
-      if (line.length) lines.push(line);
-      if (!lines.length) lines.push([]);
-      y -= blk.gap;
-      lines.forEach(ln => {
+      if (cur.length) lines.push(cur);
+      return lines;
+    };
+
+    const PW = 595, PH = 842, TOP = 792, BOTTOM = 64;
+    const pages = [];
+    let ops, y;
+    const newPage = () => { ops = []; pages.push(ops); y = TOP; };
+    newPage();
+    const draw = (x, yy, size, bold, bytes, color) => {
+      if (!bytes.length) return;
+      ops.push((color || '0 0 0') + ' rg BT /' + (bold ? 'F2' : 'F1') + ' ' + size + ' Tf 1 0 0 1 ' +
+        x.toFixed(2) + ' ' + yy.toFixed(2) + ' Tm ' + hex(bytes) + ' Tj ET');
+    };
+    const drawLine = (x, ln, size, color) => {
+      let run = [], runBold = null;
+      const flush = () => { if (run.length) { draw(x, y, size, runBold, run, color); x += measure(run, runBold, size); } run = []; };
+      ln.forEach((tk, i) => {
+        if (runBold !== null && tk.bold !== runBold) flush();
+        runBold = tk.bold;
+        run = run.concat(tk.b);
+        if (tk.sp && i < ln.length - 1) run.push(32);
+      });
+      flush();
+    };
+
+    blocks.forEach(blk => {
+      const size = blk.size, lh = size * 1.32;
+      const cols = blk.cells.map(c => ({ x: c.x, lines: [].concat(...c.paras.map(r => wrap(r, size, c.w))) }));
+      const rows = Math.max(1, ...cols.map(c => c.lines.length));
+      y -= blk.gap || 0;
+      for (let i = 0; i < rows; i++) {
         if (y - lh < BOTTOM) newPage();
         y -= lh;
-        let x = L + blk.indent, run = [], runBold = null;
-        const flush = () => { if (run.length) { text(x, y, size, runBold, run, blk.color); x += measure(run, runBold, size); } run = []; };
-        ln.forEach((tk, i) => {
-          if (runBold !== null && tk.bold !== runBold) flush();
-          runBold = tk.bold;
-          run = run.concat(tk.b);
-          if (tk.sp && i < ln.length - 1) run.push(32);
-        });
-        flush();
-      });
+        cols.forEach(c => { if (c.lines[i]) drawLine(c.x, c.lines[i], size, blk.color); });
+      }
     });
 
-    // header (from page 2) and footer on every page
+    // "Patient: ... Visit: ..." from page 2 on, and "... Page N / M" on every page
     const N = pages.length;
     pages.forEach((pg, i) => {
       ops = pg;
-      if (i > 0) {
-        let hb = enc(header);
-        while (hb.length > 3 && measure(hb, false, 8) > R - L) hb = hb.slice(0, -4).concat(enc('...'));
-        text(L, 815, 8, false, hb, '0.4 0.4 0.4');
-      }
-      text(L, 34, 8, false, enc(footer), '0.4 0.4 0.4');
+      if (i > 0) header.forEach(h => {
+        let hb = enc(h.text);
+        while (hb.length > 4 && measure(hb, false, 8) > h.w) hb = hb.slice(0, -1);
+        draw(h.x, 815, 8, false, hb, '0.4 0.4 0.4');
+      });
+      draw(50, 34, 8, false, enc(footer), '0.4 0.4 0.4');
       const pn = enc('Page ' + (i + 1) + ' / ' + N);
-      text(R - measure(pn, false, 8), 34, 8, false, pn, '0.4 0.4 0.4');
+      draw(545 - measure(pn, false, 8), 34, 8, false, pn, '0.4 0.4 0.4');
     });
 
     // assemble the file
