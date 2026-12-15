@@ -1,6 +1,5 @@
 /*
- * Download the last N "Peer Support" InSync notes as PDFs.
- * Works on two sites:
+ * One bookmark for three sites:
  *
  *   InSync (*.insynchcs.com) - open a patient's Facesheet, click the bookmark.
  *     Downloads that patient's last HOW_MANY notes of VISIT_TYPE.
@@ -9,6 +8,11 @@
  *     click the bookmark. No questions: for every client card that says
  *     "Reporting available", it downloads that client's last HOW_MANY notes of
  *     VISIT_TYPE, taken from the session notes already loaded on the page.
+ *
+ *   Dragon (admindragon.com) - click the bookmark on any Dragon page. Exports
+ *     all HCBS goals with their objectives as hcbs-goals-<date>.json (also
+ *     copied to the clipboard). On Goals > HCBS Goals it uses the filters set
+ *     there. (Formerly the separate "Export HCBS Goals" bookmarklet.)
  *
  * This file is loaded by a small bookmarklet, so any change committed here
  * is picked up the next time the bookmark is clicked (GitHub can take up to
@@ -56,10 +60,11 @@
 
   if (window.__psNotesBusy) { alert('Already downloading, please wait.'); return; }
 
-  const onPortal = /(^|\.)linksnetwork\.com$/i.test(location.hostname) || /^\/app\/peer-services/i.test(location.pathname);
-  const onInSync = !onPortal && !!window.jQuery && /facesheet/i.test(location.pathname);
-  if (!onPortal && !onInSync) {
-    alert('Open a patient\'s Facesheet in InSync, or the Serenity Ops Portal, then click this bookmark again.');
+  const onDragon = /^https:\/\/(www\.)?admindragon\.com$/i.test(location.origin);
+  const onPortal = !onDragon && (/(^|\.)linksnetwork\.com$/i.test(location.hostname) || /^\/app\/peer-services/i.test(location.pathname));
+  const onInSync = !onDragon && !onPortal && !!window.jQuery && /facesheet/i.test(location.pathname);
+  if (!onDragon && !onPortal && !onInSync) {
+    alert('Open a patient\'s Facesheet in InSync, the Serenity Ops Portal, or Dragon (admindragon.com), then click this bookmark again.');
     return;
   }
   window.__psNotesBusy = true;
@@ -158,7 +163,8 @@
   })();
 
   try {
-    if (onPortal) await runPortal();
+    if (onDragon) await runDragon();
+    else if (onPortal) await runPortal();
     else await runInSync();
   } catch (e) {
     ui.panel(VISIT_TYPE + ' notes');
@@ -166,6 +172,145 @@
     console.error(e);
   } finally {
     window.__psNotesBusy = false;
+  }
+
+  /* =====================================================================
+   * Dragon (admindragon.com): export all HCBS goals with their objectives
+   * Same as the "Export HCBS Goals" bookmarklet: from any Dragon page it
+   * exports every goal; on Goals > HCBS Goals it uses the filters set there.
+   * Downloads hcbs-goals-<date>.json and copies the same JSON to the clipboard.
+   * ===================================================================== */
+  async function runDragon() {
+    const BASE = location.origin;
+
+    // On the HCBS Goals page, use its agency and current filters.
+    // Anywhere else (e.g. the dashboard), load that page in the background to get the agency.
+    let doc = document;
+    // (The dashboard has its own empty #agency_id inside a popup, so check the address too.)
+    const pageAgency = document.querySelector('input#agency_id');
+    const onGoalsPage = /^\/goal\/hcbs-goals\/?$/.test(location.pathname) && !!(pageAgency && pageAgency.value);
+    if (!onGoalsPage) {
+      try {
+        const r = await fetch(`${BASE}/goal/hcbs-goals`, { credentials: 'same-origin' });
+        if (!r.ok || /\/login/i.test(r.url)) throw new Error();
+        doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      } catch (e) { alert('Could not open HCBS Goals in the background. Are you logged in to Dragon?'); return; }
+    }
+    // Filters only apply when run from the goals page itself; elsewhere export everything.
+    const val = sel => { if (!onGoalsPage && sel !== 'input#agency_id') return ''; const el = doc.querySelector(sel); return el ? (el.value || '') : ''; };
+    const csrf = (document.querySelector('meta[name="csrf-token"]') || doc.querySelector('meta[name="csrf-token"]') || {}).content || '';
+    const agencyId = val('input#agency_id');
+    if (!agencyId) { alert('Could not find your agency. Are you logged in to Dragon?'); return; }
+
+    const strip = s => {
+      if (s == null) return '';
+      const d = document.createElement('div'); d.innerHTML = String(s);
+      return (d.textContent || '').replace(/\s+/g, ' ').trim();
+    };
+    const unesc = s => { const t = document.createElement('textarea'); t.innerHTML = String(s || ''); return t.value; };
+
+    const cols = ['agency_name|a.agency_name|true|true', 'student_name|s.student_name|true|true',
+      'hcode_description|h.description|true|true', 'goal_id|goal_id|true|true',
+      'during_school_hours|during_school_hours|true|true', 'adl_goal|adl_goal|true|true',
+      'valued_outcomes|student_hcbs_goals.valued_outcomes|false|false',
+      'provider_assigned_goal|student_hcbs_goals.provider_assigned_goal|false|false',
+      'description|student_hcbs_goals.description|true|false', 'start_date|start_date|true|true',
+      'end_date|end_date|true|true', 'action|action|true|true'];
+
+    const headers = { 'X-CSRF-TOKEN': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' };
+    const PAGE = 500;
+    let rows = [], start = 0, total = Infinity, draw = 1;
+
+    try {
+      while (start < total) {
+        const p = new URLSearchParams();
+        p.set('draw', draw++);
+        cols.forEach((c, i) => {
+          const [data, name, searchable, orderable] = c.split('|');
+          p.set(`columns[${i}][data]`, data); p.set(`columns[${i}][name]`, name);
+          p.set(`columns[${i}][searchable]`, searchable); p.set(`columns[${i}][orderable]`, orderable);
+          p.set(`columns[${i}][search][value]`, ''); p.set(`columns[${i}][search][regex]`, 'false');
+        });
+        p.set('order[0][column]', '9'); p.set('order[0][dir]', 'desc');
+        p.set('start', start); p.set('length', PAGE);
+        p.set('search[value]', ''); p.set('search[regex]', 'false');
+        p.set('agency_id', agencyId);
+        p.set('student_id', val('#student'));
+        p.set('hcbs_hcode_id', val('#hcbs_hcode_filter'));
+        p.set('supervisor_filter', val('#supervisor_filter'));
+        const cur = onGoalsPage && document.querySelector('#show_current_goals');
+        p.set('show_current_goals', cur && cur.checked ? 1 : 0);
+
+        const r = await fetch(`${BASE}/goal/hcbsgoalsdata?${p}`, { headers, credentials: 'same-origin' });
+        if (!r.ok) throw new Error(`Goals request failed (HTTP ${r.status}). Are you still logged in?`);
+        const j = await r.json();
+        const batch = j.data || [];
+        rows = rows.concat(batch);
+        total = Number(j.recordsFiltered ?? j.recordsTotal ?? rows.length);
+        if (!batch.length) break;
+        start += batch.length;
+      }
+
+      // Objectives normally come embedded in each goal's "activity" field.
+      // If one doesn't parse, fall back to the per-goal objectives request.
+      const fetchObjectives = async row => {
+        const m = /id="([^"]+)"/.exec(row.action || '');
+        if (!m) return [];
+        const body = new URLSearchParams({ id: unesc(m[1]), _token: csrf });
+        const r = await fetch(`${BASE}/goal/gethcbsgoalobjectives`, {
+          method: 'POST', credentials: 'same-origin',
+          headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body
+        });
+        if (!r.ok) return [];
+        const j = await r.json();
+        return (j.activity_arr || []).map(strip);
+      };
+
+      let fallbacks = 0;
+      const goals = await Promise.all(rows.map(async row => {
+        let objectives = null;
+        try {
+          const parsed = JSON.parse(unesc(row.activity));
+          if (Array.isArray(parsed)) objectives = parsed.map(strip).filter(Boolean);
+        } catch (e) { /* fall through */ }
+        if (!objectives) { fallbacks++; objectives = await fetchObjectives(row); }
+        return {
+          client: strip(row.student_name),
+          service: strip(row.hcode_description),
+          goal: strip(row.description),
+          objectives,
+          goal_id: row.goal_id ?? null,
+          start_date: row.start_date ?? null,
+          end_date: row.end_date ?? null,
+          adl_goal: strip(row.adl_goal),
+          during_school_hours: strip(row.during_school_hours),
+          modality: row.goal_modality ? strip(row.goal_modality.modality) : null,
+          provider_assigned_goal: strip(row.provider_assigned_goal) || null,
+          valued_outcomes: strip(row.valued_outcomes) || null,
+          agency: strip(row.agency_name),
+          record_id: row.id ?? null
+        };
+      }));
+
+      const out = { exported_at: new Date().toISOString(), count: goals.length, goals };
+      const json = JSON.stringify(out, null, 2);
+
+      let copied = false;
+      try { await navigator.clipboard.writeText(json); copied = true; } catch (e) { /* needs focus */ }
+
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+      a.download = `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+
+      const nObj = goals.reduce((n, g) => n + g.objectives.length, 0);
+      alert(`Exported ${goals.length} goals, ${nObj} objectives.` +
+        (copied ? '\nCopied to clipboard and downloaded.' : '\nDownloaded (clipboard copy was blocked).') +
+        (fallbacks ? `\n(${fallbacks} goal(s) needed a separate objectives lookup.)` : ''));
+    } catch (err) {
+      alert('HCBS goals export failed: ' + err.message);
+    }
   }
 
   /* =====================================================================
