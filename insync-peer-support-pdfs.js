@@ -15,8 +15,7 @@
  *         filters set there), and
  *       - the last DRAGON_SESSIONS confirmed sessions of each client's each
  *         service, with the note filed for each.
- *     The JSON is copied to the clipboard (to paste into pss-crm) and, while
- *     DRAGON_DOWNLOAD_FILE is on, also saved as "<worker's name>.json".
+ *     The JSON is copied to the clipboard, to paste into pss-crm. No file is saved.
  *     The format is described above runDragon() below.
  *
  * This file is loaded by a small bookmarklet, so any change committed here
@@ -63,7 +62,6 @@
   const HOW_MANY = 3;                // how many notes per patient / client
   const PORTAL_AT_ONCE = 6;          // portal: PDFs requested at the same time
   const DRAGON_SESSIONS = 3;         // Dragon: how many last sessions per client and service
-  const DRAGON_DOWNLOAD_FILE = true; // Dragon: also save the JSON as a file (it is always copied to the clipboard)
 
   if (window.__psNotesBusy) { alert('Already downloading, please wait.'); return; }
 
@@ -389,25 +387,14 @@
           return ok;
         } catch (e) { return false; }
       };
-      // Named after the worker signed in to Dragon, as the top bar shows it (e.g. "SUSSMAN SHLOIMY.json").
-      const fileName = worker ? `${worker}.json` : `hcbs-goals-${new Date().toISOString().slice(0, 10)}.json`;
-      const download = () => {
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
-        a.download = fileName;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-      };
-
+      const done = 'Copied to the clipboard \u2714 Paste it into pss-crm.';
       const copied = await copy();
-      const copyLine = ui.log(copied ? 'Copied to the clipboard ✔' : 'Not copied yet: click Copy.', copied ? 'ok' : 'warn');
-      if (DRAGON_DOWNLOAD_FILE) { download(); ui.log('Saved as "' + fileName + '"', 'ok'); }
+      const copyLine = ui.log(copied ? done : 'Not copied yet: click Copy.', copied ? 'ok' : 'warn');
       ui.buttons([
         { label: copied ? 'Copy again' : 'Copy', primary: !copied, onClick: async () => {
           const ok = await copy();
-          ui.set(copyLine, ok ? 'Copied to the clipboard ✔' : 'The copy was refused. Use Download file.', ok ? 'ok' : 'bad');
-        } },
-        { label: 'Download file', onClick: download }
+          ui.set(copyLine, ok ? done : 'The copy was refused. Click Copy again.', ok ? 'ok' : 'bad');
+        } }
       ]);
     } catch (err) {
       ui.log('The export failed: ' + err.message, 'bad');
