@@ -3,18 +3,24 @@
  *
  *   InSync (*.insynchcs.com) - open a patient's Facesheet, click the bookmark.
  *     Downloads that patient's last HOW_MANY notes of VISIT_TYPE.
+ *     On Park Slope's own InSync (pscmh.insynchcs.com) it downloads three kinds:
+ *     the last HOW_MANY Peer Support notes, the last HOW_MANY therapy notes
+ *     ("TH - ..." visits, not assessments such as "TH - PA1"), and the newest
+ *     "Treatment Plan Non-billable" visit, which holds the client's plan.
  *
  *   Serenity Ops Portal (portal.linksnetwork.com) - open the Peer Report page,
  *     click the bookmark. No questions: for every client card that says
  *     "Reporting available", it downloads that client's last HOW_MANY notes of
  *     VISIT_TYPE, taken from the session notes already loaded on the page.
  *
- *   Dragon (admindragon.com; United Courage, Rayim) - click the bookmark on any
- *     Dragon page while signed in as the worker. Exports, as one JSON:
+ *   Dragon (admindragon.com; United Courage, Rayim, NYC4C) - click the bookmark
+ *     on any Dragon page while signed in as the worker. Exports, as one JSON:
  *       - all HCBS goals with their objectives (on Goals > HCBS Goals: with the
  *         filters set there), and
  *       - the last DRAGON_SESSIONS confirmed sessions of each client's each
- *         service, with the note filed for each.
+ *         service, with the note filed for each. NYC4C is an Article 31
+ *         (MHOTRS) agency: its sessions are on the History screen and its note
+ *         is another form, so its entries carry note_form "mhotrs".
  *     The JSON is copied to the clipboard, to paste into pss-crm. No file is saved.
  *     The format is described above runDragon() below.
  *
@@ -204,9 +210,15 @@
    * the way the Provider Session List does (/teachersession/sessionlist) and
    * each note the way its View button does (/teachersession/viewsession).
    *
+   * NYC4C (an Article 31 / MHOTRS agency, hcbs_agency_type 6) keeps its sessions on
+   * the History screen instead (/opwdd/listhistorydata) and opens each note with
+   * /dashboard/sessionconfirmeddetails; its note is the MHOTRS form. If the goals
+   * can't be read, the sessions are still exported, and the other way round.
+   *
    * The JSON (format 2; what was there before is unchanged):
    *   {
    *     "format": 2, "exported_at": "<ISO time>", "worker": "LAST FIRST", "agency": "UNITED COURAGE",
+   *     "note_form": "hcbs" | "mhotrs",          // which note form the sessions are (also on each entry)
    *     "count": <number of goals>,
    *     "goals": [ { client, service, goal, objectives: [..], goal_id, start_date, end_date, adl_goal,
    *                  during_school_hours, modality, provider_assigned_goal, valued_outcomes, agency, record_id } ],
@@ -226,6 +238,20 @@
    *     } ],                                       // newest first within each client and service
    *     "sessions_problems": [ "<what could not be read, in a sentence>" ]
    *   }
+   *
+   * A NYC4C (note_form "mhotrs") session has the same client, client_dob (null: not on its
+   * screens), service, agency, session_date, start_time, end_time, duration_minutes,
+   * approved, location, address and session_id as above, and instead of the HCBS note:
+   *     goals: [ { goal, objectives: [], long_term_goal, category, goal_id } ],   // the goal(s) on the note
+   *     location: "HOME" | "COMMUNITY" | ...,      // "Where did the session take place?"
+   *     address: "<street address>" | null,        // only for a session away from home
+   *     delivery_location: "OFFSITE", delivery_type: "", language: "Yiddish",
+   *     focus_of_session: ["..."], focus_of_session_other: "",
+   *     interventions: ["..."], intervention_other: "",          // "Interventions/Methods Provided"
+   *     response_toward_intervention: "", progress: "Minimal progress",
+   *     continued_treatment_required: "", continued_treatment_required_other: "",
+   *     plan: "Continue weekly services ...", plan_other: "",
+   *     session_summary: "...", progress_comment: "...", plan_comment: "..."   // the note's three texts
    * ===================================================================== */
   async function runDragon() {
     const BASE = location.origin;
@@ -238,18 +264,26 @@
     // (The dashboard has its own empty #agency_id inside a popup, so check the address too.)
     const pageAgency = document.querySelector('input#agency_id');
     const onGoalsPage = /^\/goal\/hcbs-goals\/?$/.test(location.pathname) && !!(pageAgency && pageAgency.value);
+    // If the goals can't be read, the sessions are still exported (goalsProblem says why).
+    let goalsProblem = '';
     if (!onGoalsPage) {
       try {
         const r = await fetch(`${BASE}/goal/hcbs-goals`, { credentials: 'same-origin' });
-        if (!r.ok || /\/login/i.test(r.url)) throw new Error();
+        if (/\/login/i.test(r.url)) { ui.set(goalsLine, 'You are not signed in to Dragon. Sign in, then click the bookmark again.', 'bad'); return; }
+        if (!r.ok) throw new Error();
         doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-      } catch (e) { ui.set(goalsLine, 'Could not open HCBS Goals in the background. Are you logged in to Dragon?', 'bad'); return; }
+      } catch (e) { goalsProblem = 'the HCBS Goals page did not open'; }
     }
     // Filters only apply when run from the goals page itself; elsewhere export everything.
     const val = sel => { if (!onGoalsPage && sel !== 'input#agency_id') return ''; const el = doc.querySelector(sel); return el ? (el.value || '') : ''; };
     const csrf = (document.querySelector('meta[name="csrf-token"]') || doc.querySelector('meta[name="csrf-token"]') || {}).content || '';
-    const agencyId = val('input#agency_id');
-    if (!agencyId) { ui.set(goalsLine, 'Could not find your agency. Are you logged in to Dragon?', 'bad'); return; }
+    // The agency, from the goals page; else from this page's own forms (NYC4C's screens have it there).
+    const pageAgencyId = () => {
+      const el = [...document.querySelectorAll('input[name="agency_id"]')].find(x => x.value);
+      return el ? el.value : '';
+    };
+    const agencyId = val('input#agency_id') || pageAgencyId();
+    if (!agencyId && !goalsProblem) goalsProblem = 'your agency could not be found on the HCBS Goals page';
 
     const strip = s => {
       if (s == null) return '';
@@ -257,6 +291,40 @@
       return (d.textContent || '').replace(/\s+/g, ' ').trim();
     };
     const unesc = s => { const t = document.createElement('textarea'); t.innerHTML = String(s || ''); return t.value; };
+
+    // ---- shared by both kinds of session list
+    const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const pad = x => String(x).padStart(2, '0');
+    const isoDay = v => {      // "01-Jan-2026", "December 2, 2026", "12/02/2026" or "2026-01-01" -> "2026-01-01"
+      const t = String(v || '').trim();
+      let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(t);
+      if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+      m = /^(\d{1,2})-([A-Za-z]{3})[A-Za-z]*-(\d{4})$/.exec(t);
+      if (m && MONTHS[m[2].toLowerCase()]) return `${m[3]}-${pad(MONTHS[m[2].toLowerCase()])}-${pad(m[1])}`;
+      m = /^([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})$/.exec(t);
+      if (m && MONTHS[m[1].toLowerCase()]) return `${m[3]}-${pad(MONTHS[m[1].toLowerCase()])}-${pad(m[2])}`;
+      m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t);
+      return m ? `${m[3]}-${pad(m[1])}-${pad(m[2])}` : '';
+    };
+    const hhmm = v => {        // "03:45 PM" -> "15:45"
+      const m = /^(\d{1,2}):(\d{2})\s*([AP]M)?$/i.exec(String(v || '').trim());
+      if (!m) return '';
+      let h = +m[1] % 12;
+      if (!m[3]) h = +m[1]; else if (/pm/i.test(m[3])) h += 12;
+      return h < 24 && +m[2] < 60 ? `${pad(h)}:${m[2]}` : '';
+    };
+    const now = new Date();
+    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const plain = v => {       // a note's text: plain, its paragraphs kept
+      let t = v == null ? '' : String(v);
+      if (/<[a-z!\/]|&[a-z#0-9]+;/i.test(t)) {
+        const d = document.createElement('div');
+        d.innerHTML = t.replace(/<br\s*\/?>/gi, '\n');
+        t = d.textContent || '';
+      }
+      return t.replace(/\r\n?/g, '\n').split('\n').map(x => x.replace(/[ \t\u00a0]+/g, ' ').trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    };
+    const parsed = v => { if (typeof v !== 'string') return v || null; try { return JSON.parse(v); } catch (e) { return null; } };
 
     const cols = ['agency_name|a.agency_name|true|true', 'student_name|s.student_name|true|true',
       'hcode_description|h.description|true|true', 'goal_id|goal_id|true|true',
@@ -268,36 +336,41 @@
 
     const headers = { 'X-CSRF-TOKEN': csrf, 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' };
     const PAGE = 500;
-    let rows = [], start = 0, total = Infinity, draw = 1;
+    let rows = [], start = 0, total = agencyId ? Infinity : 0, draw = 1;
 
     try {
-      while (start < total) {
-        const p = new URLSearchParams();
-        p.set('draw', draw++);
-        cols.forEach((c, i) => {
-          const [data, name, searchable, orderable] = c.split('|');
-          p.set(`columns[${i}][data]`, data); p.set(`columns[${i}][name]`, name);
-          p.set(`columns[${i}][searchable]`, searchable); p.set(`columns[${i}][orderable]`, orderable);
-          p.set(`columns[${i}][search][value]`, ''); p.set(`columns[${i}][search][regex]`, 'false');
-        });
-        p.set('order[0][column]', '9'); p.set('order[0][dir]', 'desc');
-        p.set('start', start); p.set('length', PAGE);
-        p.set('search[value]', ''); p.set('search[regex]', 'false');
-        p.set('agency_id', agencyId);
-        p.set('student_id', val('#student'));
-        p.set('hcbs_hcode_id', val('#hcbs_hcode_filter'));
-        p.set('supervisor_filter', val('#supervisor_filter'));
-        const cur = onGoalsPage && document.querySelector('#show_current_goals');
-        p.set('show_current_goals', cur && cur.checked ? 1 : 0);
+      try {
+        while (start < total) {
+          const p = new URLSearchParams();
+          p.set('draw', draw++);
+          cols.forEach((c, i) => {
+            const [data, name, searchable, orderable] = c.split('|');
+            p.set(`columns[${i}][data]`, data); p.set(`columns[${i}][name]`, name);
+            p.set(`columns[${i}][searchable]`, searchable); p.set(`columns[${i}][orderable]`, orderable);
+            p.set(`columns[${i}][search][value]`, ''); p.set(`columns[${i}][search][regex]`, 'false');
+          });
+          p.set('order[0][column]', '9'); p.set('order[0][dir]', 'desc');
+          p.set('start', start); p.set('length', PAGE);
+          p.set('search[value]', ''); p.set('search[regex]', 'false');
+          p.set('agency_id', agencyId);
+          p.set('student_id', val('#student'));
+          p.set('hcbs_hcode_id', val('#hcbs_hcode_filter'));
+          p.set('supervisor_filter', val('#supervisor_filter'));
+          const cur = onGoalsPage && document.querySelector('#show_current_goals');
+          p.set('show_current_goals', cur && cur.checked ? 1 : 0);
 
-        const r = await fetch(`${BASE}/goal/hcbsgoalsdata?${p}`, { headers, credentials: 'same-origin' });
-        if (!r.ok) throw new Error(`Goals request failed (HTTP ${r.status}). Are you still logged in?`);
-        const j = await r.json();
-        const batch = j.data || [];
-        rows = rows.concat(batch);
-        total = Number(j.recordsFiltered ?? j.recordsTotal ?? rows.length);
-        if (!batch.length) break;
-        start += batch.length;
+          const r = await fetch(`${BASE}/goal/hcbsgoalsdata?${p}`, { headers, credentials: 'same-origin' });
+          if (!r.ok) throw new Error(`Goals request failed (HTTP ${r.status}). Are you still logged in?`);
+          const j = await r.json();
+          const batch = j.data || [];
+          rows = rows.concat(batch);
+          total = Number(j.recordsFiltered ?? j.recordsTotal ?? rows.length);
+          if (!batch.length) break;
+          start += batch.length;
+        }
+      } catch (e) {
+        goalsProblem = e.message;
+        rows = [];
       }
 
       // Objectives normally come embedded in each goal's "activity" field.
@@ -342,31 +415,40 @@
       }));
 
       const nObj = goals.reduce((n, g) => n + g.objectives.length, 0);
-      ui.set(goalsLine, `Goals: ${goals.length} goals, ${nObj} objectives ✔` +
+      if (goalsProblem) ui.set(goalsLine, `Goals: not read (${goalsProblem}).`, 'bad');
+      else ui.set(goalsLine, `Goals: ${goals.length} goals, ${nObj} objectives ✔` +
         (fallbacks ? ` (${fallbacks} needed a separate objectives lookup)` : ''), 'ok');
 
       // ---- the last sessions of each client's each service, with their notes
       const sessLine = ui.log('Sessions: reading the list…');
       const agencyName = (goals.find(g => g.agency) || {}).agency || '';
-      let sessions = [], sessionProblems = [];
+      let sessions = [], sessionProblems = [], noteForm = '', sessionsWorker = '', sessionsAgency = '';
+      if (goalsProblem) sessionProblems.push('The goals could not be read: ' + goalsProblem + '.');
       try {
         const got = await lastSessions(sessLine, agencyName);
         sessions = got.sessions;
-        sessionProblems = got.problems;
+        sessionProblems = sessionProblems.concat(got.problems);
+        noteForm = got.form;
+        sessionsWorker = got.worker || '';
+        sessionsAgency = got.agency || '';
         const groups = new Set(sessions.map(x => x.client + '|' + x.service)).size;
         ui.set(sessLine, `Sessions: ${sessions.length} notes (the last ${DRAGON_SESSIONS} or fewer of ${groups} client-service` +
           `${groups === 1 ? '' : 's'}) ✔`, sessions.length ? 'ok' : 'warn');
       } catch (e) {
         console.error(e);
-        sessionProblems = ['The sessions could not be read: ' + e.message + '.'];
-        ui.set(sessLine, 'Sessions: not read (' + e.message + '). The goals are still exported.', 'bad');
+        sessionProblems.push('The sessions could not be read: ' + e.message + '.');
+        ui.set(sessLine, 'Sessions: not read (' + e.message + ').' + (goals.length ? ' The goals are still exported.' : ''), 'bad');
       }
-      sessionProblems.forEach(m => ui.log(m, 'warn'));
+      sessionProblems.filter(m => !/^The (goals|sessions) could not be read/.test(m)).forEach(m => ui.log(m, 'warn'));
+      if (!goals.length && !sessions.length) { ui.log('Nothing to copy.', 'bad'); return; }
 
+      // The worker signed in, as Dragon shows them: the top bar (HCBS screens) or the profile corner (NYC4C's).
       const who = document.querySelector('.dragon-topbar-username') || doc.querySelector('.dragon-topbar-username');
-      const worker = who ? clean(who.getAttribute('title') || who.textContent) : '';
+      const prof = document.querySelector('.profile-name');
+      const worker = (who ? clean(who.getAttribute('title') || who.textContent) : '') || (prof ? clean(prof.textContent) : '') || sessionsWorker;
       const out = {
-        format: 2, exported_at: new Date().toISOString(), worker: worker, agency: agencyName,
+        format: 2, exported_at: new Date().toISOString(), worker: worker, agency: agencyName || sessionsAgency,
+        note_form: noteForm || 'hcbs',
         count: goals.length, goals,
         sessions_per_service: DRAGON_SESSIONS, sessions, sessions_problems: sessionProblems
       };
@@ -401,7 +483,177 @@
     }
 
     // The signed-in worker's last DRAGON_SESSIONS confirmed sessions for each client and service.
+    // HCBS agencies (United Courage, Rayim) keep them in the Provider Session List; Article 31
+    // agencies (NYC4C: MHOTRS) in the History screen, with another note form.
     async function lastSessions(line, agencyName) {
+      const typeHere = (document.querySelector('#hcbs_agency_type') || {}).value;
+      if (/^\/mhotrs\//i.test(location.pathname) || typeHere === '6') return mhotrsSessions(line, agencyName);
+      let hcbs = null, hcbsError = null;
+      try { hcbs = await hcbsSessions(line, agencyName); } catch (e) { hcbsError = e; }
+      if (hcbs && hcbs.sessions.length) return hcbs;
+      // Nothing there: an MHOTRS sign-in clicked from another screen?
+      try {
+        const m = await mhotrsSessions(line, agencyName);
+        if (m.sessions.length || !hcbs) return m;
+      } catch (e) { /* not an MHOTRS sign-in */ }
+      if (hcbs) return hcbs;
+      throw hcbsError;
+    }
+
+    // ---- NYC4C (Article 31 / MHOTRS): the History screen, and the note its View opens
+    async function mhotrsSessions(line, agencyName) {
+      const problems = [];
+      const tidOf = d => {
+        const input = d.querySelector('input#session_teacher_id');
+        const bell = d.querySelector('#showNotifications[data-tid]');
+        return (input && input.value) || (bell && bell.getAttribute('data-tid')) || '';
+      };
+      let hdoc = document;
+      if (!tidOf(document)) {
+        const r = await fetch(`${BASE}/mhotrs/history`, { credentials: 'same-origin' });
+        if (!r.ok || /\/login/i.test(r.url) || !/\/mhotrs\//i.test(r.url)) throw new Error('the History screen did not open');
+        hdoc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      }
+      const teacherId = tidOf(hdoc);
+      if (!teacherId) throw new Error('no worker was found on the History screen');
+      const token = csrf || ((hdoc.querySelector('meta[name="csrf-token"]') || {}).content || '');
+      const hdrs = { ...headers, 'X-CSRF-TOKEN': token };
+      const prof = hdoc.querySelector('.profile-name');
+
+      // The History list, newest first (as its table asks for it).
+      const hcols = ['service_name|hh.description', 'student_name|sd.student_name', 'session_date|session_date',
+        'session_times|session_timein', 'total_hours|session_duration', 'status|status', 'action|action'];
+      const all = [];
+      let from = 0, total = Infinity, n = 1;
+      while (from < total && from < 5000) {
+        const p = new URLSearchParams();
+        p.set('draw', n++);
+        hcols.forEach((c, i) => {
+          const [data, name] = c.split('|');
+          p.set(`columns[${i}][data]`, data); p.set(`columns[${i}][name]`, name);
+          p.set(`columns[${i}][searchable]`, 'true'); p.set(`columns[${i}][orderable]`, i === 2 || i === 3 ? 'true' : 'false');
+          p.set(`columns[${i}][search][value]`, ''); p.set(`columns[${i}][search][regex]`, 'false');
+        });
+        p.set('order[0][column]', '2'); p.set('order[0][dir]', 'desc');
+        p.set('order[1][column]', '3'); p.set('order[1][dir]', 'desc');
+        p.set('start', from); p.set('length', 200);
+        ['search', 'service', 'student'].forEach(k => p.set(k, ''));
+        p.set('teacher', teacherId);
+        p.set('select_status', ''); p.set('session_get_all', '0'); p.set('note_status', '');
+        p.set('own_only', '0'); p.set('others_only', '0');
+        const r = await fetch(`${BASE}/opwdd/listhistorydata?${p}`, { headers: hdrs, credentials: 'same-origin' });
+        if (/\/login/i.test(r.url)) throw new Error('you are no longer signed in to Dragon');
+        if (!r.ok) throw new Error(`the History list failed (HTTP ${r.status})`);
+        const j = await r.json();
+        const batch = j.data || [];
+        all.push(...batch);
+        total = Number(j.recordsFiltered ?? j.recordsTotal ?? all.length);
+        if (!batch.length) break;
+        from += batch.length;
+        ui.set(line, `Sessions: reading the History list\u2026 ${all.length} of ${total}`);
+      }
+
+      // Confirmed sessions up to today, not rejected, newest first, by client and service.
+      const groups = new Map(), seenRows = new Set();
+      all.forEach(row => {
+        const day = isoDay(row.session_date);
+        const key = `${row.session}|${row.session_student_id}`;
+        if (+row.is_confirmed !== 1 || !day || day > today || !row.session || !row.session_student_id || seenRows.has(key) ||
+          /reject|declin|delet|void|cancel/i.test(strip(row.status))) return;
+        seenRows.add(key);
+        const g = `${row.session_student_id}|${row.hcbs_hcode_id}`;
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push({ row, day, start: hhmm(row.session_timein) });
+      });
+      groups.forEach(l => l.sort((a, b) => b.day.localeCompare(a.day) || b.start.localeCompare(a.start)));
+
+      const titles = v => (Array.isArray(v) ? v : v ? [v] : []).map(strip).filter(Boolean);
+      // One session's note, as the History screen's View opens it.
+      const noteOf = async item => {
+        const row = item.row, sid = row.session_student_id;
+        const r = await fetch(`${BASE}/dashboard/sessionconfirmeddetails`, {
+          method: 'POST', credentials: 'same-origin',
+          headers: { ...hdrs, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+          body: new URLSearchParams({ session: row.session })
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        if (!j || +j.key !== 1) throw new Error('not opened');
+        const sd = j.session_data || {}, conf = j.session_confirmed || {};
+        if (+conf.is_rejected === 1 || +conf.save_as_draft === 1) return null;
+        const a = (j.session_notes_article || {})[sid];
+        if (!a || typeof a !== 'object') return null;
+        const sn = (j.session_notes || {})[sid] || {};
+        const st = (j.session_students || []).find(x => x.session_student_id === sid) || {};
+        const where = strip(Array.isArray(conf.where_took_place) ? conf.where_took_place.join(', ') : conf.where_took_place);
+        const away = !!where && !/^home$/i.test(where);
+        const minutes = Number(sd.session_duration);
+        return {
+          note_form: 'mhotrs',
+          client: strip(st.session_student_name || (st.student || {}).student_name || row.student_name),
+          client_dob: null,
+          service: strip((sd.hcbs_hcodes || {}).description || row.service_name),
+          agency: strip((j.agencyData || {}).agency_name) || agencyName,
+          session_date: isoDay(sd.session_date) || item.day,
+          start_time: hhmm(sd.session_timein) || item.start,
+          end_time: hhmm(sd.session_timeout) || hhmm(row.session_timeout),
+          duration_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : null,
+          approved: +(st.notes_approved ?? sd.notes_approved ?? row.notes_approved) === 1,
+          goals: (j.session_goals || []).filter(g => !g.student_id || g.student_id === sid).map(g => ({
+            goal: strip(g.description),
+            objectives: [],
+            long_term_goal: strip(g.provider_assigned_goal) || null,
+            category: strip(g.valued_outcomes) || null,
+            goal_id: g.id ?? null
+          })),
+          location: where,
+          address: away ? (strip(conf.took_place_other) || null) : null,
+          delivery_location: strip(sn.service_location || conf.service_location),
+          delivery_type: strip(sn.delivery_type || conf.delivery_type),
+          language: strip(a.language_title),
+          focus_of_session: titles(a.focus_of_session_title),
+          focus_of_session_other: strip(a.focus_of_session_other),
+          interventions: titles(a.interventions_provided_title),
+          intervention_other: strip(a.interventions_provided_other),
+          response_toward_intervention: strip(a.response_toward_intervention_title),
+          progress: strip(a.progress_made_towards_goals_title),
+          continued_treatment_required: strip(a.continued_treatment_required_title),
+          continued_treatment_required_other: strip(a.continued_treatment_required_other),
+          plan: strip(a.plan_title),
+          plan_other: strip(a.plan_other),
+          session_summary: plain(a.session_summary),
+          progress_comment: plain(a.progress_comment),
+          plan_comment: plain(a.plan_comment),
+          session_id: row.session
+        };
+      };
+
+      const lists = [...groups.values()];
+      let done = 0;
+      const out = new Map();
+      await pool(lists, 4, async list => {
+        const got = [];
+        let failed = 0, tried = 0;
+        for (const item of list) {
+          if (got.length >= DRAGON_SESSIONS || failed >= 3 || tried >= DRAGON_SESSIONS + 5) break;
+          tried++;
+          try {
+            const note = await noteOf(item);
+            if (note && (note.session_summary || note.progress_comment)) { got.push(note); done++; ui.set(line, `Sessions: ${done} notes read\u2026`); }
+          } catch (e) { failed++; }
+        }
+        if (failed) problems.push(`${strip(list[0].row.student_name)}, ${strip(list[0].row.service_name)}: ${failed} session note${failed === 1 ? '' : 's'} could not be opened.`);
+        out.set(list, got);
+      });
+      const sessions = [].concat(...lists.map(l => out.get(l) || []));
+      sessions.sort((x, y) => x.client.localeCompare(y.client) || x.service.localeCompare(y.service) ||
+        y.session_date.localeCompare(x.session_date) || y.start_time.localeCompare(x.start_time));
+      const agency = (sessions.find(x => x.agency) || {}).agency || '';
+      return { sessions, problems, form: 'mhotrs', worker: prof ? clean(prof.textContent) : strip((all[0] || {}).teacher_name), agency };
+    }
+
+    // ---- United Courage, Rayim (HCBS): the Provider Session List, and the note its View button opens
+    async function hcbsSessions(line, agencyName) {
       const problems = [];
       const postForm = async (path, data) => {
         const r = await fetch(BASE + path, {
@@ -479,25 +731,6 @@
         return all;
       };
 
-      const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-      const pad = x => String(x).padStart(2, '0');
-      const isoDay = v => {                      // "01-Jan-2026" or "2026-01-01" -> "2026-01-01"
-        const t = String(v || '').trim();
-        let m = /^(\d{4})-(\d{2})-(\d{2})/.exec(t);
-        if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-        m = /^(\d{1,2})-([A-Za-z]{3})[A-Za-z]*-(\d{4})$/.exec(t);
-        return m && MONTHS[m[2].toLowerCase()] ? `${m[3]}-${pad(MONTHS[m[2].toLowerCase()])}-${pad(m[1])}` : '';
-      };
-      const hhmm = v => {                        // "03:45 PM" -> "15:45"
-        const m = /^(\d{1,2}):(\d{2})\s*([AP]M)?$/i.exec(String(v || '').trim());
-        if (!m) return '';
-        let h = +m[1] % 12;
-        if (!m[3]) h = +m[1]; else if (/pm/i.test(m[3])) h += 12;
-        return h < 24 && +m[2] < 60 ? `${pad(h)}:${m[2]}` : '';
-      };
-      const now = new Date();
-      const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-
       // Confirmed sessions (a note was filed), up to today, newest first, by client and service.
       const groups = new Map(), seenRows = new Set();
       const take = rows => rows.forEach(row => {
@@ -519,17 +752,6 @@
       }
       groups.forEach(l => l.sort((a, b) => b.day.localeCompare(a.day) || b.start.localeCompare(a.start)));
 
-      const plain = v => {                       // a note's text: plain, its paragraphs kept
-        let t = v == null ? '' : String(v);
-        if (/<[a-z!\/]|&[a-z#0-9]+;/i.test(t)) {
-          const d = document.createElement('div');
-          d.innerHTML = t.replace(/<br\s*\/?>/gi, '\n');
-          t = d.textContent || '';
-        }
-        return t.replace(/\r\n?/g, '\n').split('\n').map(x => x.replace(/[ \t ]+/g, ' ').trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
-      };
-      const parsed = v => { if (typeof v !== 'string') return v || null; try { return JSON.parse(v); } catch (e) { return null; } };
-
       // One session's note, as its View button loads it.
       const noteOf = async item => {
         const row = item.row, sid = row.session_student_id;
@@ -550,6 +772,7 @@
         const community = typeof sn.community_location === 'string' ? strip(sn.community_location) : '';
         const minutes = Number((S.session_data || {}).session_duration);
         return {
+          note_form: 'hcbs',
           client: strip(row.student_name || sd.student_name),
           client_dob: dob[sid] || null,
           service: strip(sd.hcode_name || ((S.session_data || {}).hcbs_hcodes || {}).description || String(row.session_type || '').split('/').pop()),
@@ -596,7 +819,7 @@
       const sessions = [].concat(...lists.map(l => out.get(l) || []));
       sessions.sort((a, b) => a.client.localeCompare(b.client) || a.service.localeCompare(b.service) ||
         b.session_date.localeCompare(a.session_date) || b.start_time.localeCompare(a.start_time));
-      return { sessions, problems };
+      return { sessions, problems, form: 'hcbs' };
     }
   }
 
@@ -1089,7 +1312,17 @@
    * ===================================================================== */
   async function runInSync() {
     const $ = window.jQuery;
-    ui.panel(VISIT_TYPE + ' notes');
+    // What to download. Park Slope's own InSync (pscmh) has three: its peer notes, its
+    // therapists' progress notes, and the newest Treatment Plan visit (the client's whole plan).
+    const parkSlope = /^pscmh\./i.test(location.hostname);
+    const wanted = VISIT_TYPE.toLowerCase();
+    const wants = parkSlope ? [
+      { label: 'Peer Support', count: HOW_MANY, match: t => /peer support/i.test(t) },
+      // "TH - Individual 45 minutes" and the like; not an assessment ("TH - PA1") or an intake.
+      { label: 'Therapy', count: HOW_MANY, match: t => /^TH\b/i.test(t) && !/\bPA\d*\b|assess|intake|evaluat/i.test(t) },
+      { label: 'Treatment Plan', count: 1, match: t => /treatment plan/i.test(t) }
+    ] : [{ label: VISIT_TYPE, count: HOW_MANY, match: t => t.toLowerCase().includes(wanted) }];
+    ui.panel(parkSlope ? 'Park Slope notes' : VISIT_TYPE + ' notes');
     const t0 = Date.now();
 
     const base = (window.BaseURL || (location.origin + '/')).replace(/\/?$/, '/');
@@ -1107,7 +1340,6 @@
 
     const ribbon = document.querySelector('#divPatientRibbonPatientInfo span');
     const patient = clean(ribbon ? ribbon.textContent : '') || 'Patient';
-    const wanted = VISIT_TYPE.toLowerCase();
 
     // 1. encounter list
     async function getEncounters(pageSize) {
@@ -1128,14 +1360,19 @@
         const noteImg = tr.querySelector('[id^="EditEncNotePop_"]');
         const m = ((noteImg && noteImg.getAttribute('onclick')) || '').match(
           /OpenFSEncounterNote\(\s*this\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([^']*)'\s*,\s*(\d+)\s*,\s*(\d+)/);
+        // Without the click handler, the row's own attributes say the same.
+        const attr = (sel, name) => { const el = tr.querySelector(sel); return el ? el.getAttribute(name) : null; };
+        const eid = m ? m[1] : ((noteImg && /^EditEncNotePop_(\d+)$/.exec(noteImg.id)) || [])[1] || null;
+        const status = m ? +m[6] : +(attr('[encounterstaus]', 'encounterstaus') || NaN);
         const dm = (tds[0] ? tds[0].textContent : '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
         rows.push({
           type: type,
-          eid: m ? m[1] : null,
-          pid: m ? m[2] : null,
-          providerId: m ? m[5] : null,
-          status: m ? +m[6] : null,
-          inProgress: !!tr.querySelector('img[src*="encInprogress"]'),
+          eid: eid,
+          pid: m ? m[2] : (attr('[data-patientid]', 'data-patientid') || attr('[patientid]', 'patientid')),
+          providerId: m ? m[5] : (attr('[data-encounterproviderid]', 'data-encounterproviderid') || attr('[providerid]', 'providerid')),
+          status: Number.isFinite(status) ? status : null,
+          // In progress (status 2) means not signed yet: no PDF. Status 3 and up are signed.
+          inProgress: !!tr.querySelector('img[src*="encInprogress"]') || status === 2,
           dateText: dm ? dm[0] : '',
           dateIso: dm ? dm[3] + '-' + ('0' + dm[1]).slice(-2) + '-' + ('0' + dm[2]).slice(-2) : ''
         });
@@ -1187,14 +1424,14 @@
     }
 
     // 6. temp PDF -> file (runs in the background while the next note is prepared)
-    async function downloadPdf(enc, url, line) {
+    async function downloadPdf(enc, url, line, label) {
       try {
         const r = await fetch(url, { credentials: 'same-origin' });
         if (!r.ok) throw new Error('PDF download failed (' + r.status + ')');
         const buf = await r.arrayBuffer();
         if (!isPdf(buf)) throw new Error('response was not a PDF');
-        const dup = await sameAs(buf, enc.dateText);
-        saveBlob(new Blob([buf], { type: 'application/pdf' }), patient + ' - ' + VISIT_TYPE + ' - ' + (enc.dateIso || enc.eid));
+        const dup = await sameAs(buf, label + ' ' + enc.dateText);
+        saveBlob(new Blob([buf], { type: 'application/pdf' }), patient + ' - ' + label + ' - ' + (enc.dateIso || enc.eid));
         ui.set(line, enc.dateText + ' – downloaded ✔' + (dup ? '  ⚠ same file as ' + dup + ', check it' : ''), dup ? 'warn' : 'ok');
         return true;
       } catch (e) {
@@ -1203,43 +1440,63 @@
       }
     }
 
-    ui.log('Reading encounter list…');
+    const listLine = ui.log('Reading encounter list\u2026');
     let size = 20, list;
     for (;;) {
       list = await getEncounters(size);
-      const hits = list.rows.filter(r => r.eid && r.type.toLowerCase().includes(wanted) && !r.inProgress);
-      if (hits.length >= HOW_MANY + 2 || list.rows.length >= list.total || list.rows.length < size) break;
-      size = Math.min(list.total || size * 4, size * 4);
+      if (list.rows.length >= list.total || list.rows.length < size) break;
+      // Enough of every group (with room for a few unsigned ones)? Park Slope's treatment plan
+      // can be far back, so there the whole list is read.
+      const enough = !parkSlope && wants.every(w => list.rows.filter(r => r.eid && w.match(r.type) && !r.inProgress).length >= w.count + 2);
+      if (enough) break;
+      size = Math.min(list.total || size * 4, parkSlope ? 2000 : size * 4);
     }
-    const candidates = list.rows.filter(r => r.eid && r.type.toLowerCase().includes(wanted));
-    if (!candidates.length) {
-      ui.log('No "' + VISIT_TYPE + '" visits found for this patient.', 'bad');
-      return;
-    }
+    ui.set(listLine, 'Read ' + list.rows.length + ' visit' + (list.rows.length === 1 ? '' : 's') + '.', 'dim');
 
-    let done = 0, idx = 0;
-    while (done < HOW_MANY && idx < candidates.length) {
-      const downloads = [];
-      while (done + downloads.length < HOW_MANY && idx < candidates.length) {
-        const enc = candidates[idx++];
-        if (enc.inProgress) { ui.log(enc.dateText + ' – skipped (in progress, not signed)', 'dim'); continue; }
-        const line = ui.log(enc.dateText + ' – getting note…');
-        try {
-          const url = await getNotePdfUrl(enc);
-          ui.set(line, enc.dateText + ' – downloading…');
-          downloads.push(downloadPdf(enc, url, line));
-        } catch (e) {
-          ui.set(line, enc.dateText + ' – skipped (' + e.message + ')', 'dim');
-        }
+    let got = 0, asked = 0;
+    const short = [];
+    for (const w of wants) {
+      const out = wants.length > 1 ? ui.group(w.label) : { log: ui.log };
+      asked += w.count;
+      const candidates = list.rows.filter(r => r.eid && w.match(r.type));
+      if (!candidates.length) {
+        out.log('No "' + w.label + '" visits found for this patient.', 'bad');
+        short.push(w.label + ': none');
+        continue;
       }
-      done += (await Promise.all(downloads)).filter(Boolean).length;
-      if (!downloads.length) break;
+      let done = 0, idx = 0;
+      while (done < w.count && idx < candidates.length) {
+        const downloads = [];
+        while (done + downloads.length < w.count && idx < candidates.length) {
+          const enc = candidates[idx++];
+          if (enc.inProgress) { out.log(enc.dateText + ' \u2013 skipped (in progress, not signed)', 'dim'); continue; }
+          const line = out.log(enc.dateText + ' \u2013 getting note\u2026');
+          try {
+            const url = await getNotePdfUrl(enc);
+            ui.set(line, enc.dateText + ' \u2013 downloading\u2026');
+            downloads.push(downloadPdf(enc, url, line, w.label));
+          } catch (e) {
+            ui.set(line, enc.dateText + ' \u2013 skipped (' + e.message + ')', 'dim');
+          }
+        }
+        done += (await Promise.all(downloads)).filter(Boolean).length;
+        if (!downloads.length) break;
+      }
+      got += done;
+      if (done < w.count) short.push(w.label + ': ' + done + ' of ' + w.count);
     }
     await saveChain;
     const secs = Math.round((Date.now() - t0) / 1000);
-    ui.log(done === HOW_MANY
-      ? 'Done in ' + secs + ' s – ' + done + ' PDFs downloaded.'
-      : 'Finished – only ' + done + ' of ' + HOW_MANY + ' PDFs could be downloaded.',
-      done === HOW_MANY ? 'ok' : 'bad');
+    if (wants.length === 1) {
+      ui.log(got === asked
+        ? 'Done in ' + secs + ' s \u2013 ' + got + ' PDFs downloaded.'
+        : 'Finished \u2013 only ' + got + ' of ' + asked + ' PDFs could be downloaded.',
+        got === asked ? 'ok' : 'bad');
+    } else {
+      ui.log(short.length
+        ? 'Finished in ' + secs + ' s \u2013 ' + got + ' PDF' + (got === 1 ? '' : 's') + ' downloaded. Fewer than asked: ' + short.join('; ') + '.'
+        : 'Done in ' + secs + ' s \u2013 ' + got + ' PDFs downloaded.',
+        short.length ? 'bad' : 'ok');
+    }
   }
 })();
