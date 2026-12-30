@@ -5,8 +5,9 @@
  *     Downloads that patient's last HOW_MANY notes of VISIT_TYPE.
  *     On Park Slope's own InSync (pscmh.insynchcs.com) it downloads three kinds:
  *     the last HOW_MANY Peer Support notes, the last HOW_MANY therapy notes
- *     ("TH - ..." visits, not assessments such as "TH - PA1"), and the newest
- *     "Treatment Plan Non-billable" visit, which holds the client's plan.
+ *     ("TH - ..." visits, not assessments such as "TH - PA1"), the newest
+ *     "Treatment Plan Non-billable" visit, which holds the client's plan, and
+ *     the newest "Intake Non-Billable" visit.
  *
  *   Serenity Ops Portal (portal.linksnetwork.com) - open the Peer Report page,
  *     click the bookmark. No questions: for every client card that says
@@ -1320,7 +1321,9 @@
       { label: 'Peer Support', count: HOW_MANY, match: t => /peer support/i.test(t) },
       // "TH - Individual 45 minutes" and the like; not an assessment ("TH - PA1") or an intake.
       { label: 'Therapy', count: HOW_MANY, match: t => /^TH\b/i.test(t) && !/\bPA\d*\b|assess|intake|evaluat/i.test(t) },
-      { label: 'Treatment Plan', count: 1, match: t => /treatment plan/i.test(t) }
+      { label: 'Treatment Plan', count: 1, match: t => /treatment plan/i.test(t) },
+      // "Intake Non-Billable": the newest one.
+      { label: 'Intake', count: 1, match: t => /^intake\b/i.test(t) }
     ] : [{ label: VISIT_TYPE, count: HOW_MANY, match: t => t.toLowerCase().includes(wanted) }];
     ui.panel(parkSlope ? 'Park Slope notes' : VISIT_TYPE + ' notes');
     const t0 = Date.now();
